@@ -47,7 +47,8 @@ export class Matchmaker {
     entry: Omit<QueueEntry, "joinedAt">,
     isBlocked: IsBlockedFn = () => false
   ): EnqueueResult {
-    const existingRoom = this.getRoomBySocket(entry.socketId);
+    const existingRoom =
+      this.getRoomBySocket(entry.socketId) ?? this.getRoomByDevice(entry.deviceId);
     if (existingRoom) {
       return { status: "already_in_room", room: existingRoom };
     }

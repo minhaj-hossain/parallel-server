@@ -30,6 +30,121 @@ export interface FriendshipRecord {
 export interface FriendStore {
   upsertFriendship(deviceAId: string, deviceBId: string): Promise<FriendshipRecord>;
   findFriendshipById(friendshipId: string): Promise<FriendshipRecord | null>;
+  listAllFriendships?(): Promise<FriendshipRecord[]>;
+  listFriendshipsForDevice?(deviceId: string): Promise<FriendshipRecord[]>;
+}
+
+/**
+ * In-memory mutual-friendship registry so random matchmaking can exclude
+ * existing friends and presence updates can push instantly without extra DB reads.
+ */
+export class FriendRegistry {
+  private readonly friendshipsById = new Map<string, FriendshipRecord>();
+  private readonly pairKeys = new Set<string>();
+  private readonly byDevice = new Map<string, Set<string>>();
+
+  private pairKey(a: string, b: string): string {
+    const [sortedA, sortedB] = sortDevicePair(a, b);
+    return `${sortedA}:${sortedB}`;
+  }
+
+  add(record: FriendshipRecord) {
+    this.friendshipsById.set(record.id, record);
+    this.pairKeys.add(this.pairKey(record.deviceAId, record.deviceBId));
+
+    let setA = this.byDevice.get(record.deviceAId);
+    if (!setA) {
+      setA = new Set();
+      this.byDevice.set(record.deviceAId, setA);
+    }
+    setA.add(record.id);
+
+    let setB = this.byDevice.get(record.deviceBId);
+    if (!setB) {
+      setB = new Set();
+      this.byDevice.set(record.deviceBId, setB);
+    }
+    setB.add(record.id);
+  }
+
+  areFriends = (deviceA: string, deviceB: string): boolean => {
+    return this.pairKeys.has(this.pairKey(deviceA, deviceB));
+  };
+
+  getFriendshipsForDevice(deviceId: string): FriendshipRecord[] {
+    const ids = this.byDevice.get(deviceId);
+    if (!ids) return [];
+    const result: FriendshipRecord[] = [];
+    for (const id of ids) {
+      const rec = this.friendshipsById.get(id);
+      if (rec) result.push(rec);
+    }
+    return result;
+  }
+
+  async loadFromDb(store: FriendStore): Promise<void> {
+    if (!store.listAllFriendships) return;
+    const rows = await store.listAllFriendships();
+    this.friendshipsById.clear();
+    this.pairKeys.clear();
+    this.byDevice.clear();
+    for (const row of rows) {
+      this.add(row);
+    }
+  }
+
+  async loadForDevice(deviceId: string, store: FriendStore): Promise<void> {
+    if (!store.listFriendshipsForDevice) return;
+    const rows = await store.listFriendshipsForDevice(deviceId);
+    for (const row of rows) {
+      this.add(row);
+    }
+  }
+
+  evictDevice(deviceId: string, isDeviceActive?: (id: string) => boolean): void {
+    const ids = this.byDevice.get(deviceId);
+    if (!ids) return;
+    for (const id of Array.from(ids)) {
+      const rec = this.friendshipsById.get(id);
+      if (!rec) {
+        ids.delete(id);
+        continue;
+      }
+      const peerId = rec.deviceAId === deviceId ? rec.deviceBId : rec.deviceAId;
+      if (isDeviceActive?.(peerId)) continue;
+      this.friendshipsById.delete(id);
+      this.pairKeys.delete(this.pairKey(rec.deviceAId, rec.deviceBId));
+      ids.delete(id);
+      const peerSet = this.byDevice.get(peerId);
+      if (peerSet) {
+        peerSet.delete(id);
+        if (peerSet.size === 0) this.byDevice.delete(peerId);
+      }
+    }
+    if (ids.size === 0) {
+      this.byDevice.delete(deviceId);
+    }
+  }
+}
+
+export function emitFriendPresenceUpdate(
+  io: Server,
+  deviceId: string,
+  isOnline: boolean,
+  friendRegistry: FriendRegistry,
+  getSocketIdsByDevice: (deviceId: string) => string[]
+) {
+  const friendships = friendRegistry.getFriendshipsForDevice(deviceId);
+  for (const friendship of friendships) {
+    const otherDeviceId =
+      friendship.deviceAId === deviceId ? friendship.deviceBId : friendship.deviceAId;
+    const targetSocketIds = getSocketIdsByDevice(otherDeviceId);
+    for (const targetSocketId of targetSocketIds) {
+      io.sockets.sockets.get(targetSocketId)?.emit("friend:presence", {
+        online: { [friendship.id]: isOnline },
+      });
+    }
+  }
 }
 
 /**
@@ -71,6 +186,27 @@ export const defaultPrismaFriendStore: FriendStore = {
       },
     });
   },
+  async listAllFriendships() {
+    return prisma.friendship.findMany({
+      select: {
+        id: true,
+        deviceAId: true,
+        deviceBId: true,
+      },
+    });
+  },
+  async listFriendshipsForDevice(deviceId: string) {
+    return prisma.friendship.findMany({
+      where: {
+        OR: [{ deviceAId: deviceId }, { deviceBId: deviceId }],
+      },
+      select: {
+        id: true,
+        deviceAId: true,
+        deviceBId: true,
+      },
+    });
+  },
 };
 
 // Keep one-sided pending requests strictly in memory, isolated per Matchmaker instance.
@@ -94,6 +230,7 @@ export interface FriendHandlerOptions {
   getSocketIdsByDevice: (deviceId: string) => string[];
   filterEngine?: FilterEngine;
   messageLimiter?: TokenBucketLimiter;
+  friendRegistry?: FriendRegistry;
 }
 
 /**
@@ -110,7 +247,7 @@ export function registerFriendHandlers(
   matchmaker: Matchmaker,
   options: FriendHandlerOptions
 ) {
-  const { store, getSocketIdsByDevice, filterEngine, messageLimiter } = options;
+  const { store, getSocketIdsByDevice, filterEngine, messageLimiter, friendRegistry } = options;
 
   socket.on("friend:request", async (rawPayload: unknown) => {
     const parsed = friendRequestSchema.safeParse(rawPayload);
@@ -178,6 +315,7 @@ export function registerFriendHandlers(
     try {
       const [deviceAId, deviceBId] = sortDevicePair(callerDeviceId, partnerDeviceId);
       const friendship = await store.upsertFriendship(deviceAId, deviceBId);
+      friendRegistry?.add(friendship);
       pendingMap.delete(active.roomId);
 
       const mutualPayload = {
@@ -296,16 +434,26 @@ export function registerFriendHandlers(
         }
       }
 
-      socket.emit("friend:message", {
+      const myEchoPayload = {
         friendshipId: friendship.id,
         id: messageId,
         tempId: parsed.data.tempId,
-        sender: "me",
+        sender: "me" as const,
         text: outgoingText,
         sentAt,
         delivered,
         ...(wasFiltered ? { filtered: true } : {}),
-      });
+      };
+
+      // Sync sender echo across all open tabs of the caller's device
+      const callerSocketIds = getSocketIdsByDevice(callerDeviceId);
+      if (callerSocketIds.length > 0) {
+        for (const callerSocketId of callerSocketIds) {
+          io.sockets.sockets.get(callerSocketId)?.emit("friend:message", myEchoPayload);
+        }
+      } else {
+        socket.emit("friend:message", myEchoPayload);
+      }
 
       if (!delivered) {
         socket.emit("safety:warning", {

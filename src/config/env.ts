@@ -14,14 +14,49 @@ const envSchema = z.object({
     .transform((value) =>
       value
         .split(",")
-        .map((origin) => origin.trim())
+        .map((origin) => origin.trim().replace(/\/+$/, ""))
         .filter(Boolean)
-    ),
+    )
+    .superRefine((origins, ctx) => {
+      if (origins.length === 0) {
+        ctx.addIssue({
+          code: "custom",
+          message: "CORS_ORIGINS must contain at least one origin",
+        });
+        return;
+      }
+      for (const origin of origins) {
+        if (origin === "*") {
+          ctx.addIssue({
+            code: "custom",
+            message: "CORS_ORIGINS must not contain wildcard '*' when credentials are enabled",
+          });
+          continue;
+        }
+        try {
+          const parsed = new URL(origin);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            ctx.addIssue({
+              code: "custom",
+              message: `Invalid CORS origin protocol: ${origin}`,
+            });
+          }
+        } catch {
+          ctx.addIssue({
+            code: "custom",
+            message: `Invalid CORS origin URL: ${origin}`,
+          });
+        }
+      }
+    }),
   DATABASE_URL: z.string().min(1).optional(),
   DATABASE_URL_UNPOOLED: z.string().min(1).optional(),
   BETTER_AUTH_SECRET: z.string().min(16).optional(),
   BETTER_AUTH_URL: z.string().url().default("http://localhost:4000"),
   HASH_SALT: z.string().min(16).optional(),
+  MAX_CONNECTIONS_PER_IP: z.coerce.number().int().min(1).max(1000).default(30),
+  SESSION_INIT_MAX_PER_MIN: z.coerce.number().int().min(1).max(2000).default(60),
+  PRESENCE_BROADCAST_INTERVAL_MS: z.coerce.number().int().min(500).max(60_000).default(3_000),
 }).superRefine((data, ctx) => {
   if (data.NODE_ENV !== "production") return;
 

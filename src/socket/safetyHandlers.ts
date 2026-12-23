@@ -28,6 +28,9 @@ export type SnapshotMessage = z.infer<typeof snapshotMessageSchema>;
 
 export interface SafetyStore {
   listAllBlocks(): Promise<Array<{ blockerId: string; blockedId: string }>>;
+  listBlocksForDevice?(
+    deviceId: string
+  ): Promise<Array<{ blockerId: string; blockedId: string }>>;
   upsertBlock(blockerId: string, blockedId: string): Promise<void>;
   createReport(input: {
     reporterId: string;
@@ -40,6 +43,14 @@ export interface SafetyStore {
 export const defaultPrismaSafetyStore: SafetyStore = {
   async listAllBlocks() {
     return prisma.deviceBlock.findMany({
+      select: { blockerId: true, blockedId: true },
+    });
+  },
+  async listBlocksForDevice(deviceId: string) {
+    return prisma.deviceBlock.findMany({
+      where: {
+        OR: [{ blockerId: deviceId }, { blockedId: deviceId }],
+      },
       select: { blockerId: true, blockedId: true },
     });
   },
@@ -76,17 +87,59 @@ function pairKey(deviceA: string, deviceB: string): string {
  */
 export class BlockRegistry {
   private readonly blockedPairs = new Set<string>();
+  private readonly byDevice = new Map<string, Set<string>>();
+
+  private indexPair(deviceId: string, peerId: string) {
+    let set = this.byDevice.get(deviceId);
+    if (!set) {
+      set = new Set();
+      this.byDevice.set(deviceId, set);
+    }
+    set.add(peerId);
+  }
 
   async loadFromDb(store: Pick<SafetyStore, "listAllBlocks">): Promise<void> {
     const rows = await store.listAllBlocks();
     this.blockedPairs.clear();
+    this.byDevice.clear();
     for (const row of rows) {
-      this.blockedPairs.add(pairKey(row.blockerId, row.blockedId));
+      this.addPair(row.blockerId, row.blockedId);
+    }
+  }
+
+  async loadForDevice(
+    deviceId: string,
+    store: Pick<SafetyStore, "listBlocksForDevice">
+  ): Promise<void> {
+    if (!store.listBlocksForDevice) return;
+    const rows = await store.listBlocksForDevice(deviceId);
+    for (const row of rows) {
+      this.addPair(row.blockerId, row.blockedId);
+    }
+  }
+
+  evictDevice(deviceId: string, isDeviceActive?: (id: string) => boolean): void {
+    const peers = this.byDevice.get(deviceId);
+    if (!peers) return;
+    for (const peerId of Array.from(peers)) {
+      if (isDeviceActive?.(peerId)) continue;
+      this.blockedPairs.delete(pairKey(deviceId, peerId));
+      peers.delete(peerId);
+      const peerSet = this.byDevice.get(peerId);
+      if (peerSet) {
+        peerSet.delete(deviceId);
+        if (peerSet.size === 0) this.byDevice.delete(peerId);
+      }
+    }
+    if (peers.size === 0) {
+      this.byDevice.delete(deviceId);
     }
   }
 
   addPair(deviceA: string, deviceB: string): void {
     this.blockedPairs.add(pairKey(deviceA, deviceB));
+    this.indexPair(deviceA, deviceB);
+    this.indexPair(deviceB, deviceA);
   }
 
   readonly isBlocked = (deviceA: string, deviceB: string): boolean => {

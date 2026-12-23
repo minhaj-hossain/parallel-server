@@ -6,7 +6,12 @@ import { prisma } from "../db";
 import { FilterEngine } from "../moderation/filters";
 import { IpConnectionLimiter, TokenBucketLimiter } from "../moderation/rateLimit";
 import { registerChatHandlers, tryResumeChatSession } from "./chatHandlers";
-import { defaultPrismaFriendStore, registerFriendHandlers } from "./friendHandlers";
+import {
+  defaultPrismaFriendStore,
+  emitFriendPresenceUpdate,
+  FriendRegistry,
+  registerFriendHandlers,
+} from "./friendHandlers";
 import {
   BlockRegistry,
   defaultPrismaSafetyStore,
@@ -24,8 +29,9 @@ const activeSocketsByDevice = new Map<string, Set<string>>();
 const matchmaker = new Matchmaker();
 const filterEngine = new FilterEngine();
 const messageLimiter = new TokenBucketLimiter({ capacity: 5, refillWindowMs: 3_000 });
-const ipConnectionLimiter = new IpConnectionLimiter(5);
+const ipConnectionLimiter = new IpConnectionLimiter(env.MAX_CONNECTIONS_PER_IP);
 const blockRegistry = new BlockRegistry();
+const friendRegistry = new FriendRegistry();
 
 export async function refreshFilterRules() {
   try {
@@ -43,23 +49,100 @@ export async function refreshBlockRegistry() {
   }
 }
 
-// Simple per-IP limiter for session:init to prevent DB row-spam DoS
+export async function refreshFriendRegistry() {
+  try {
+    await friendRegistry.loadFromDb(defaultPrismaFriendStore);
+  } catch (err) {
+    console.error("[friend-registry-refresh-error]", err instanceof Error ? err.message : err);
+  }
+}
+
+// Bounded per-IP limiter for session:init (CGNAT-friendly default: 60/min)
 const SESSION_INIT_WINDOW_MS = 60_000;
-const SESSION_INIT_MAX_PER_WINDOW = 20;
+const SESSION_INIT_MAX_ENTRIES = 10_000;
+const SESSION_INIT_SWEEP_MS = 60_000;
 const sessionInitAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function pruneSessionInitAttempts(now = Date.now()) {
+  for (const [key, entry] of sessionInitAttempts) {
+    if (entry.resetAt <= now) {
+      sessionInitAttempts.delete(key);
+    }
+  }
+}
+
+const sessionInitSweepTimer = setInterval(() => {
+  pruneSessionInitAttempts();
+}, SESSION_INIT_SWEEP_MS);
+sessionInitSweepTimer.unref();
 
 function checkSessionInitRateLimit(ipHash: string): boolean {
   const now = Date.now();
   const existing = sessionInitAttempts.get(ipHash);
   if (!existing || existing.resetAt <= now) {
+    if (!existing && sessionInitAttempts.size >= SESSION_INIT_MAX_ENTRIES) {
+      const oldestKey = sessionInitAttempts.keys().next().value;
+      if (oldestKey !== undefined) {
+        sessionInitAttempts.delete(oldestKey);
+      }
+    }
     sessionInitAttempts.set(ipHash, { count: 1, resetAt: now + SESSION_INIT_WINDOW_MS });
     return true;
   }
-  if (existing.count >= SESSION_INIT_MAX_PER_WINDOW) {
+  if (existing.count >= env.SESSION_INIT_MAX_PER_MIN) {
     return false;
   }
   existing.count += 1;
   return true;
+}
+
+// Short TTL cache for returning devices to cushion Neon DB during reconnect storms
+const DEVICE_CACHE_TTL_MS = 2 * 60_000;
+const DEVICE_CACHE_MAX_ENTRIES = 20_000;
+const LAST_SEEN_UPDATE_INTERVAL_MS = 10 * 60_000;
+
+interface CachedDeviceRecord {
+  id: string;
+  isBanned: boolean;
+  banReason: string | null;
+  banExpiresAt: Date | null;
+  lastSeenSyncedAt: number;
+  cachedAt: number;
+}
+
+const deviceCacheBySecretHash = new Map<string, CachedDeviceRecord>();
+const secretHashByDeviceId = new Map<string, string>();
+
+function getCachedDevice(secretHash: string): CachedDeviceRecord | null {
+  const entry = deviceCacheBySecretHash.get(secretHash);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > DEVICE_CACHE_TTL_MS) {
+    deviceCacheBySecretHash.delete(secretHash);
+    secretHashByDeviceId.delete(entry.id);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedDevice(secretHash: string, record: CachedDeviceRecord) {
+  if (!deviceCacheBySecretHash.has(secretHash) && deviceCacheBySecretHash.size >= DEVICE_CACHE_MAX_ENTRIES) {
+    const oldestKey = deviceCacheBySecretHash.keys().next().value;
+    if (oldestKey !== undefined) {
+      const evicted = deviceCacheBySecretHash.get(oldestKey);
+      deviceCacheBySecretHash.delete(oldestKey);
+      if (evicted) secretHashByDeviceId.delete(evicted.id);
+    }
+  }
+  deviceCacheBySecretHash.set(secretHash, record);
+  secretHashByDeviceId.set(record.id, secretHash);
+}
+
+export function invalidateDeviceCache(deviceId: string) {
+  const secretHash = secretHashByDeviceId.get(deviceId);
+  if (secretHash) {
+    deviceCacheBySecretHash.delete(secretHash);
+    secretHashByDeviceId.delete(deviceId);
+  }
 }
 
 function getActiveSocketCount(): number {
@@ -130,6 +213,9 @@ export function disconnectDevice(
   reason: string,
   expiresAt?: Date | null
 ) {
+  // Always invalidate cached device state immediately so bans take effect right away
+  invalidateDeviceCache(deviceId);
+
   const socketIds = activeSocketsByDevice.get(deviceId);
   if (!socketIds) return;
 
@@ -146,44 +232,79 @@ export function disconnectDevice(
   activeSocketsByDevice.delete(deviceId);
 }
 
+export function isAllowedSocketOrigin(
+  origin: string | undefined,
+  allowedOrigins: readonly string[],
+  isProduction: boolean
+): { allowed: boolean; reason?: string } {
+  if (!origin) {
+    return isProduction
+      ? { allowed: false, reason: "Origin required" }
+      : { allowed: true };
+  }
+  const normalized = origin.trim().replace(/\/+$/, "");
+  if (!allowedOrigins.includes(normalized)) {
+    return { allowed: false, reason: "Forbidden origin" };
+  }
+  return { allowed: true };
+}
+
 export function attachSocketServer(httpServer: http.Server): Server {
   const io = new Server(httpServer, {
     cors: {
       origin: env.CORS_ORIGINS,
       credentials: true,
     },
+    // Reject disallowed origins at the Engine.IO HTTP handshake before allocating a session
+    allowRequest(req, callback) {
+      const check = isAllowedSocketOrigin(
+        req.headers.origin,
+        env.CORS_ORIGINS,
+        env.isProduction
+      );
+      if (!check.allowed) {
+        callback(check.reason ?? "Forbidden origin", false);
+        return;
+      }
+      callback(null, true);
+    },
     maxHttpBufferSize: 16 * 1024, // 16 KB cap prevents oversized payload DoS
     pingInterval: 25_000,
     pingTimeout: 20_000,
   });
 
-  // Defense-in-depth origin check on handshake
+  // Defense-in-depth origin check on Socket.IO middleware
   io.use((socket, next) => {
-    const origin = socket.handshake.headers.origin;
-    if (!origin) {
-      if (env.isProduction) {
-        next(new Error("Origin required"));
-        return;
-      }
-      next();
-      return;
-    }
-
-    if (!env.CORS_ORIGINS.includes(origin)) {
-      next(new Error("Forbidden origin"));
+    const check = isAllowedSocketOrigin(
+      socket.handshake.headers.origin,
+      env.CORS_ORIGINS,
+      env.isProduction
+    );
+    if (!check.allowed) {
+      next(new Error(check.reason ?? "Forbidden origin"));
       return;
     }
 
     next();
   });
 
-  const emitPresence = () => {
-    io.emit("presence:count", { onlineCount: getActiveSocketCount() });
+  // Throttle global presence broadcasts (dirty-check on interval) to prevent event storms
+  let lastBroadcastCount = -1;
+  const flushPresence = () => {
+    const current = getActiveSocketCount();
+    if (current === lastBroadcastCount) return;
+    lastBroadcastCount = current;
+    io.emit("presence:count", { onlineCount: current });
   };
+  const presenceTimer = setInterval(flushPresence, env.PRESENCE_BROADCAST_INTERVAL_MS);
+  presenceTimer.unref();
+  httpServer.once("close", () => {
+    clearInterval(presenceTimer);
+  });
 
-  // Warm DB-backed filter rules and block pairs in the background
+  // Warm DB-backed filter rules in the background (small table).
+  // Blocks and friendships are lazy-loaded per device on session:init.
   void refreshFilterRules();
-  void refreshBlockRegistry();
 
   io.on("connection", (socket: WhisprSocket) => {
     socket.on("session:init", async (rawPayload: unknown) => {
@@ -219,17 +340,42 @@ export function attachSocketServer(httpServer: http.Server): Server {
           return;
         }
 
-        const device = await prisma.anonymousDevice.upsert({
-          where: { secretHash },
-          update: {
-            lastSeenAt: new Date(),
-            lastIpHash,
-          },
-          create: {
-            secretHash,
-            lastIpHash,
-          },
-        });
+        const now = Date.now();
+        let device = getCachedDevice(secretHash);
+
+        if (!device) {
+          const dbDevice = await prisma.anonymousDevice.upsert({
+            where: { secretHash },
+            update: {
+              lastSeenAt: new Date(now),
+              lastIpHash,
+            },
+            create: {
+              secretHash,
+              lastIpHash,
+            },
+          });
+
+          device = {
+            id: dbDevice.id,
+            isBanned: dbDevice.isBanned,
+            banReason: dbDevice.banReason,
+            banExpiresAt: dbDevice.banExpiresAt,
+            lastSeenSyncedAt: now,
+            cachedAt: now,
+          };
+          setCachedDevice(secretHash, device);
+        } else if (now - device.lastSeenSyncedAt > LAST_SEEN_UPDATE_INTERVAL_MS) {
+          device.lastSeenSyncedAt = now;
+          void prisma.anonymousDevice
+            .update({
+              where: { id: device.id },
+              data: { lastSeenAt: new Date(now), lastIpHash },
+            })
+            .catch(() => {
+              // Non-fatal background refresh
+            });
+        }
 
         if (isBanActive(device)) {
           socket.emit("error:banned", {
@@ -242,6 +388,9 @@ export function attachSocketServer(httpServer: http.Server): Server {
 
         // If an expired temp ban is still flagged, clear it lazily
         if (device.isBanned && !isBanActive(device)) {
+          device.isBanned = false;
+          device.banReason = null;
+          device.banExpiresAt = null;
           await prisma.anonymousDevice.update({
             where: { id: device.id },
             data: { isBanned: false, banReason: null, banExpiresAt: null },
@@ -264,14 +413,31 @@ export function attachSocketServer(httpServer: http.Server): Server {
         });
 
         socket.data.deviceId = device.id;
+        const wasOffline = getSocketIdsByDevice(device.id).length === 0;
         registerActiveSocket(device.id, socket.id);
+
+        if (wasOffline) {
+          // Lazy-load only this device's blocks & friendships so RAM scales with online users
+          await Promise.allSettled([
+            blockRegistry.loadForDevice(device.id, defaultPrismaSafetyStore),
+            friendRegistry.loadForDevice(device.id, defaultPrismaFriendStore),
+          ]);
+        }
 
         const onlineCount = getActiveSocketCount();
         socket.emit("session:ready", {
           deviceId: device.id,
           onlineCount,
         });
-        emitPresence();
+        if (wasOffline) {
+          emitFriendPresenceUpdate(
+            io,
+            device.id,
+            true,
+            friendRegistry,
+            getSocketIdsByDevice
+          );
+        }
 
         // Layer 2: seamlessly restore a room if the user reconnected within the grace window
         tryResumeChatSession(io, socket, matchmaker);
@@ -289,12 +455,28 @@ export function attachSocketServer(httpServer: http.Server): Server {
         ipConnectionLimiter.release(socket.data.ipHash);
       }
       if (socket.data.deviceId) {
-        unregisterActiveSocket(socket.data.deviceId, socket.id);
+        const deviceId = socket.data.deviceId;
+        unregisterActiveSocket(deviceId, socket.id);
+        if (getSocketIdsByDevice(deviceId).length === 0) {
+          emitFriendPresenceUpdate(
+            io,
+            deviceId,
+            false,
+            friendRegistry,
+            getSocketIdsByDevice
+          );
+          const isDeviceActive = (id: string) => getSocketIdsByDevice(id).length > 0;
+          blockRegistry.evictDevice(deviceId, isDeviceActive);
+          friendRegistry.evictDevice(deviceId, isDeviceActive);
+        }
       }
-      emitPresence();
     });
 
-    registerChatHandlers(io, socket, matchmaker, blockRegistry.isBlocked, {
+    const isExcludedFromMatch = (deviceA: string, deviceB: string) =>
+      blockRegistry.isBlocked(deviceA, deviceB) ||
+      friendRegistry.areFriends(deviceA, deviceB);
+
+    registerChatHandlers(io, socket, matchmaker, isExcludedFromMatch, {
       filterEngine,
       messageLimiter,
     });
@@ -304,6 +486,7 @@ export function attachSocketServer(httpServer: http.Server): Server {
       getSocketIdsByDevice,
       filterEngine,
       messageLimiter,
+      friendRegistry,
     });
 
     registerSafetyHandlers(io, socket, matchmaker, {

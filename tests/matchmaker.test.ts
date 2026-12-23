@@ -39,7 +39,7 @@ describe("Matchmaker", () => {
     expect(mm.getStats().queueSize).toBe(1);
   });
 
-  it("returns already_in_room if a socket tries to enqueue while chatting", () => {
+  it("returns already_in_room if a socket or another tab of the same device tries to enqueue while chatting", () => {
     const mm = new Matchmaker();
 
     mm.enqueue({ socketId: "s1", deviceId: "d1", language: "any" });
@@ -47,6 +47,10 @@ describe("Matchmaker", () => {
 
     const again = mm.enqueue({ socketId: "s1", deviceId: "d1", language: "any" });
     expect(again.status).toBe("already_in_room");
+
+    const secondTab = mm.enqueue({ socketId: "s3", deviceId: "d1", language: "any" });
+    expect(secondTab.status).toBe("already_in_room");
+
     expect(mm.getStats()).toEqual({ queueSize: 0, activeRooms: 1 });
   });
 

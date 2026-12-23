@@ -117,6 +117,14 @@ function joinMatch(
   }
 
   if (result.status === "already_in_room") {
+    const isSameSocket =
+      result.room.a.socketId === socket.id || result.room.b.socketId === socket.id;
+    if (!isSameSocket) {
+      socket.emit("safety:warning", {
+        code: "ALREADY_IN_CHAT",
+        message: "You already have an active random chat open in another tab.",
+      });
+    }
     return;
   }
 

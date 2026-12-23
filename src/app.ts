@@ -33,18 +33,31 @@ export function createApp(options: CreateAppOptions = {}) {
         directives: {
           defaultSrc: ["'none'"],
           frameAncestors: ["'none'"],
+          baseUri: ["'none'"],
+          formAction: ["'none'"],
         },
       },
+      xFrameOptions: { action: "deny" },
+      referrerPolicy: { policy: "no-referrer" },
+      // Allow cross-origin Socket.IO polling from Vercel → Railway/Render while CORS remains strictly allowlisted.
+      crossOriginResourcePolicy: { policy: "cross-origin" },
       hsts: env.isProduction ? { maxAge: 31_536_000, includeSubDomains: true } : false,
     })
   );
+
+  // Permissions-Policy is not emitted by Helmet 8 by default
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    next();
+  });
 
   // Strict CORS allowlist (never use "*" with credentials)
   app.use(
     cors({
       origin(origin, callback) {
         // Allow server-to-server / curl requests without an Origin header
-        if (!origin || env.CORS_ORIGINS.includes(origin)) {
+        const normalizedOrigin = origin?.trim().replace(/\/+$/, "");
+        if (!normalizedOrigin || env.CORS_ORIGINS.includes(normalizedOrigin)) {
           callback(null, true);
           return;
         }
