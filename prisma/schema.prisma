@@ -1,0 +1,224 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DATABASE_URL_UNPOOLED")
+}
+
+// =========================================================
+// Staff Authentication & RBAC (BetterAuth compatible)
+// Regular visitors NEVER have accounts in this table.
+// =========================================================
+
+enum StaffRole {
+  ADMIN
+  MODERATOR
+}
+
+model User {
+  id            String   @id @default(cuid())
+  name          String
+  email         String   @unique
+  emailVerified Boolean  @default(false)
+  image         String?
+  role          StaffRole @default(MODERATOR) // Least-privilege default
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  sessions        Session[]
+  accounts        Account[]
+  reviewedReports Report[]   @relation("ReportReviewer")
+  auditLogs       AuditLog[] @relation("AuditActor")
+
+  @@index([role, isActive])
+  @@map("user")
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  expiresAt DateTime
+  token     String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  ipAddress String?
+  userAgent String?
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id @default(cuid())
+  accountId             String
+  providerId            String
+  userId                String
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([userId])
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id @default(cuid())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+  @@map("verification")
+}
+
+// =========================================================
+// Anonymous Visitors (NO login, NO plain IP or raw secret)
+// Casual chats are NEVER stored permanently in PostgreSQL.
+// =========================================================
+
+model AnonymousDevice {
+  id           String    @id @default(cuid())
+  secretHash   String    @unique // Salted SHA-256 hash of browser device secret
+  lastIpHash   String? // Salted SHA-256 hash of IP (never raw IP)
+  isBanned     Boolean   @default(false)
+  banReason    String?
+  banExpiresAt DateTime?
+  createdAt    DateTime  @default(now())
+  lastSeenAt   DateTime  @default(now())
+
+  friendshipsAsA Friendship[]  @relation("FriendshipA")
+  friendshipsAsB Friendship[]  @relation("FriendshipB")
+  blocksGiven    DeviceBlock[] @relation("Blocker")
+  blocksReceived DeviceBlock[] @relation("Blocked")
+  reportsFiled   Report[]      @relation("Reporter")
+  reportsAgainst Report[]      @relation("Reported")
+
+  @@index([isBanned, banExpiresAt])
+  @@index([lastIpHash])
+  @@index([lastSeenAt])
+  @@map("anonymous_devices")
+}
+
+// Created ONLY when BOTH sides send friend:request.
+// Always store sorted IDs (deviceAId < deviceBId) in application code.
+model Friendship {
+  id        String          @id @default(cuid())
+  deviceAId String
+  deviceBId String
+  createdAt DateTime        @default(now())
+  deviceA   AnonymousDevice @relation("FriendshipA", fields: [deviceAId], references: [id], onDelete: Cascade)
+  deviceB   AnonymousDevice @relation("FriendshipB", fields: [deviceBId], references: [id], onDelete: Cascade)
+
+  @@unique([deviceAId, deviceBId])
+  @@index([deviceBId])
+  @@map("friendships")
+}
+
+model DeviceBlock {
+  blockerId String
+  blockedId String
+  createdAt DateTime        @default(now())
+  blocker   AnonymousDevice @relation("Blocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked   AnonymousDevice @relation("Blocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId])
+  @@index([blockedId])
+  @@map("device_blocks")
+}
+
+// =========================================================
+// Safety, Moderation, Filters & Anonymous Stats
+// =========================================================
+
+enum ReportStatus {
+  OPEN
+  RESOLVED
+  DISMISSED
+}
+
+model Report {
+  id           String          @id @default(cuid())
+  reporterId   String
+  reportedId   String
+  reason       String
+  snapshotJson Json // Temporary safety snapshot (capped at max 20 recent messages)
+  status       ReportStatus    @default(OPEN)
+  reviewedById String?
+  resolvedAt   DateTime?
+  createdAt    DateTime        @default(now())
+
+  reporter   AnonymousDevice @relation("Reporter", fields: [reporterId], references: [id], onDelete: Cascade)
+  reported   AnonymousDevice @relation("Reported", fields: [reportedId], references: [id], onDelete: Cascade)
+  reviewedBy User?           @relation("ReportReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([reportedId])
+  @@map("reports")
+}
+
+enum FilterType {
+  WORD
+  REGEX
+  LINK
+}
+
+enum FilterAction {
+  MASK
+  BLOCK
+}
+
+model FilterRule {
+  id        String       @id @default(cuid())
+  type      FilterType
+  pattern   String
+  action    FilterAction @default(MASK)
+  enabled   Boolean      @default(true)
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  @@index([enabled, type])
+  @@map("filter_rules")
+}
+
+model DailyStat {
+  date         DateTime @id @db.Date
+  peakOnline   Int      @default(0)
+  totalMatches Int      @default(0)
+  totalReports Int      @default(0)
+
+  @@map("daily_stats")
+}
+
+// Append-only trail of every ADMIN / MODERATOR action
+model AuditLog {
+  id         String    @id @default(cuid())
+  actorId    String
+  actorRole  StaffRole
+  action     String
+  targetType String
+  targetId   String?
+  metaJson   Json?
+  createdAt  DateTime  @default(now())
+
+  actor User @relation("AuditActor", fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([actorId, createdAt])
+  @@index([action, createdAt])
+  @@index([createdAt])
+  @@map("audit_logs")
+}

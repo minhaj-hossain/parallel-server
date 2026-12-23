@@ -1,0 +1,88 @@
+import { toNodeHandler } from "better-auth/node";
+import cors from "cors";
+import express, { type NextFunction, type Request, type Response } from "express";
+import { rateLimit } from "express-rate-limit";
+import helmet from "helmet";
+import { auth } from "./auth";
+import { env } from "./config/env";
+import { healthRouter } from "./routes/health";
+
+export function createApp() {
+  const app = express();
+
+  // Hide framework fingerprint header
+  app.disable("x-powered-by");
+
+  // Required behind reverse proxies (Railway / Render) so rate limits see real client IPs
+  if (env.isProduction) {
+    app.set("trust proxy", 1);
+  }
+
+  // Security headers (CSP, X-Content-Type-Options, Referrer-Policy, HSTS in prod, etc.)
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'none'"],
+          frameAncestors: ["'none'"],
+        },
+      },
+      hsts: env.isProduction ? { maxAge: 31_536_000, includeSubDomains: true } : false,
+    })
+  );
+
+  // Strict CORS allowlist (never use "*" with credentials)
+  app.use(
+    cors({
+      origin(origin, callback) {
+        // Allow server-to-server / curl requests without an Origin header
+        if (!origin || env.CORS_ORIGINS.includes(origin)) {
+          callback(null, true);
+          return;
+        }
+        callback(new Error("Origin not allowed by CORS"));
+      },
+      credentials: true,
+      methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+      allowedHeaders: ["Content-Type", "Authorization"],
+    })
+  );
+
+  // Strict brute-force protection on staff sign-in
+  const authSignInLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    limit: 10,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    message: { error: "Too many sign-in attempts. Please try again later." },
+  });
+
+  app.use("/api/auth/sign-in", authSignInLimiter);
+
+  // Mount BetterAuth BEFORE express.json() so it can read the raw request body
+  app.all("/api/auth/*", toNodeHandler(auth));
+
+  // Cap JSON body size for all remaining API routes
+  app.use(express.json({ limit: "32kb" }));
+
+  // Routes
+  app.use(healthRouter);
+
+  // Generic 404 handler (do not leak route structure)
+  app.use((_req: Request, res: Response) => {
+    res.status(404).json({ error: "Not found" });
+  });
+
+  // Global error handler (never expose stack traces to clients)
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    if (err.message === "Origin not allowed by CORS") {
+      res.status(403).json({ error: "Forbidden origin" });
+      return;
+    }
+
+    console.error("[server-error]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  });
+
+  return app;
+}
