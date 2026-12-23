@@ -10,8 +10,9 @@ export interface QueueEntry {
 }
 
 export interface RoomParticipant {
-  socketId: string;
+  socketId: string | null;
   deviceId: string;
+  disconnectedAt?: number;
 }
 
 export interface ActiveRoom {
@@ -40,6 +41,7 @@ export class Matchmaker {
   private readonly queue: QueueEntry[] = [];
   private readonly rooms = new Map<string, ActiveRoom>();
   private readonly roomBySocket = new Map<string, string>();
+  private readonly roomByDevice = new Map<string, string>();
 
   enqueue(
     entry: Omit<QueueEntry, "joinedAt">,
@@ -83,8 +85,10 @@ export class Matchmaker {
     };
 
     this.rooms.set(room.roomId, room);
-    this.roomBySocket.set(room.a.socketId, room.roomId);
-    this.roomBySocket.set(room.b.socketId, room.roomId);
+    this.roomBySocket.set(partner.socketId, room.roomId);
+    this.roomBySocket.set(entry.socketId, room.roomId);
+    this.roomByDevice.set(partner.deviceId, room.roomId);
+    this.roomByDevice.set(entry.deviceId, room.roomId);
 
     return { status: "matched", room };
   }
@@ -102,10 +106,31 @@ export class Matchmaker {
     return this.rooms.get(roomId);
   }
 
+  getRoomByDevice(deviceId: string): ActiveRoom | undefined {
+    const roomId = this.roomByDevice.get(deviceId);
+    if (!roomId) return undefined;
+    return this.rooms.get(roomId);
+  }
+
   getPartner(socketId: string): RoomParticipant | undefined {
     const room = this.getRoomBySocket(socketId);
     if (!room) return undefined;
     return room.a.socketId === socketId ? room.b : room.a;
+  }
+
+  private deleteRoom(room: ActiveRoom) {
+    this.rooms.delete(room.roomId);
+    if (room.a.socketId) this.roomBySocket.delete(room.a.socketId);
+    if (room.b.socketId) this.roomBySocket.delete(room.b.socketId);
+    this.roomByDevice.delete(room.a.deviceId);
+    this.roomByDevice.delete(room.b.deviceId);
+  }
+
+  endRoomById(roomId: string): ActiveRoom | null {
+    const room = this.rooms.get(roomId);
+    if (!room) return null;
+    this.deleteRoom(room);
+    return room;
   }
 
   endRoom(socketId: string): { room: ActiveRoom; partner: RoomParticipant } | null {
@@ -113,9 +138,63 @@ export class Matchmaker {
     if (!room) return null;
 
     const partner = room.a.socketId === socketId ? room.b : room.a;
-    this.rooms.delete(room.roomId);
-    this.roomBySocket.delete(room.a.socketId);
-    this.roomBySocket.delete(room.b.socketId);
+    this.deleteRoom(room);
+
+    return { room, partner };
+  }
+
+  /**
+   * Holds a room open during a brief reconnect grace window.
+   * Returns `bothDisconnected: true` if neither participant has a live socket.
+   */
+  holdRoomForReconnect(socketId: string): {
+    room: ActiveRoom;
+    disconnected: RoomParticipant;
+    partner: RoomParticipant;
+    bothDisconnected: boolean;
+  } | null {
+    this.leaveQueue(socketId);
+    const room = this.getRoomBySocket(socketId);
+    if (!room) return null;
+
+    const isA = room.a.socketId === socketId;
+    const disconnected = isA ? room.a : room.b;
+    const partner = isA ? room.b : room.a;
+
+    this.roomBySocket.delete(socketId);
+    disconnected.socketId = null;
+    disconnected.disconnectedAt = Date.now();
+
+    const bothDisconnected = partner.socketId === null;
+    if (bothDisconnected) {
+      this.deleteRoom(room);
+    }
+
+    return { room, disconnected, partner, bothDisconnected };
+  }
+
+  /**
+   * Re-attaches a reconnecting device's new socketId to its held room.
+   */
+  resumeRoomForDevice(
+    deviceId: string,
+    newSocketId: string
+  ): { room: ActiveRoom; partner: RoomParticipant } | null {
+    const room = this.getRoomByDevice(deviceId);
+    if (!room) return null;
+
+    const isA = room.a.deviceId === deviceId;
+    const self = isA ? room.a : room.b;
+    const partner = isA ? room.b : room.a;
+
+    // Only resume if the slot was held (disconnected)
+    if (self.socketId !== null && self.socketId !== newSocketId) {
+      return null;
+    }
+
+    self.socketId = newSocketId;
+    self.disconnectedAt = undefined;
+    this.roomBySocket.set(newSocketId, room.roomId);
 
     return { room, partner };
   }

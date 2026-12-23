@@ -22,6 +22,30 @@ const envSchema = z.object({
   BETTER_AUTH_SECRET: z.string().min(16).optional(),
   BETTER_AUTH_URL: z.string().url().default("http://localhost:4000"),
   HASH_SALT: z.string().min(16).optional(),
+}).superRefine((data, ctx) => {
+  if (data.NODE_ENV !== "production") return;
+
+  if (!data.DATABASE_URL) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["DATABASE_URL"],
+      message: "DATABASE_URL is required in production",
+    });
+  }
+  if (!data.BETTER_AUTH_SECRET) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["BETTER_AUTH_SECRET"],
+      message: "BETTER_AUTH_SECRET is required in production",
+    });
+  }
+  if (!data.HASH_SALT) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["HASH_SALT"],
+      message: "HASH_SALT is required in production",
+    });
+  }
 });
 
 const parsed = envSchema.safeParse(process.env);

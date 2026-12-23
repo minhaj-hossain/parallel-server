@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { Server } from "socket.io";
 import { io as createClient, type Socket as ClientSocket } from "socket.io-client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { registerChatHandlers } from "../src/socket/chatHandlers";
+import { registerChatHandlers, tryResumeChatSession } from "../src/socket/chatHandlers";
 import type { WhisprSocket } from "../src/socket/index";
 import { Matchmaker } from "../src/socket/matchmaker";
 
@@ -32,7 +32,8 @@ describe("Socket.IO 1-on-1 chat integration", () => {
       const socket = rawSocket as WhisprSocket;
       // Assign synthetic deviceId from handshake auth (avoids DB dependency in unit test)
       socket.data.deviceId = String(socket.handshake.auth.deviceId || socket.id);
-      registerChatHandlers(io, socket, matchmaker);
+      registerChatHandlers(io, socket, matchmaker, undefined, { reconnectGraceMs: 250 });
+      tryResumeChatSession(io, socket, matchmaker);
     });
 
     await new Promise<void>((resolve) => httpServer.listen(0, resolve));
@@ -107,17 +108,32 @@ describe("Socket.IO 1-on-1 chat integration", () => {
       const warning = await warningPromise;
       expect(warning.code).toBe("INVALID_MESSAGE");
 
-      // 6. Spoofed roomId is ignored (never delivered to B)
+      // 6. Spoofed/stale roomId never leaks to B AND notifies sender (no silent drop)
       let leaked = false;
       clientB.once("chat:message", () => {
         leaked = true;
       });
+      const failedPromise = waitForEvent<{ tempId: string; reason: string }>(
+        clientA,
+        "chat:message:failed"
+      );
+      const staleEndedPromise = waitForEvent<{ roomId: string; reason: string }>(
+        clientA,
+        "chat:ended"
+      );
       clientA.emit("chat:message", {
         roomId: "not-my-room",
         tempId: "tmp-3",
         text: "spoof attempt",
       });
-      await new Promise((r) => setTimeout(r, 80));
+      const [failedPayload, staleEnded] = await Promise.all([failedPromise, staleEndedPromise]);
+      expect(failedPayload).toEqual({
+        roomId: "not-my-room",
+        tempId: "tmp-3",
+        reason: "room_ended",
+      });
+      expect(staleEnded.reason).toBe("disconnected");
+      await new Promise((r) => setTimeout(r, 40));
       expect(leaked).toBe(false);
 
       // 7. Skip ends room for both and re-queues caller
@@ -132,6 +148,60 @@ describe("Socket.IO 1-on-1 chat integration", () => {
       expect(endedB.reason).toBe("stranger_left");
     } finally {
       clientA.disconnect();
+      clientB.disconnect();
+    }
+  });
+
+  it("resumes a room within the reconnect grace window and ends it after expiry", async () => {
+    const clientA = createClient(url, { auth: { deviceId: "grace-a" }, transports: ["websocket"] });
+    const clientB = createClient(url, { auth: { deviceId: "grace-b" }, transports: ["websocket"] });
+    let clientA2: ClientSocket | null = null;
+
+    try {
+      await Promise.all([waitForEvent(clientA, "connect"), waitForEvent(clientB, "connect")]);
+
+      const matchA = waitForEvent<{ roomId: string }>(clientA, "chat:matched");
+      const matchB = waitForEvent<{ roomId: string }>(clientB, "chat:matched");
+      clientA.emit("queue:join", { language: "any" });
+      clientB.emit("queue:join", { language: "any" });
+      const [{ roomId }] = await Promise.all([matchA, matchB]);
+
+      // 1. A drops -> B sees partner:reconnecting
+      const reconnectingPromise = waitForEvent<{ roomId: string }>(clientB, "partner:reconnecting");
+      clientA.disconnect();
+      const reconnecting = await reconnectingPromise;
+      expect(reconnecting.roomId).toBe(roomId);
+
+      // 2. A reconnects within grace window -> both resume seamlessly
+      clientA2 = createClient(url, { auth: { deviceId: "grace-a" }, transports: ["websocket"] });
+      const resumedPromise = waitForEvent<{ roomId: string }>(clientA2, "chat:resumed");
+      const partnerReconnectedPromise = waitForEvent<{ roomId: string }>(
+        clientB,
+        "partner:reconnected"
+      );
+      const [resumed, partnerReconnected] = await Promise.all([
+        resumedPromise,
+        partnerReconnectedPromise,
+      ]);
+      expect(resumed.roomId).toBe(roomId);
+      expect(partnerReconnected.roomId).toBe(roomId);
+
+      // 3. Messages relay again after resume
+      const msgBPromise = waitForEvent<{ text: string; sender: string }>(clientB, "chat:message");
+      clientA2.emit("chat:message", { roomId, tempId: "after-resume", text: "I am back!" });
+      const msgB = await msgBPromise;
+      expect(msgB.sender).toBe("stranger");
+      expect(msgB.text).toBe("I am back!");
+
+      // 4. A drops again and stays away past graceMs (250ms) -> B receives chat:ended
+      const endedBPromise = waitForEvent<{ roomId: string; reason: string }>(clientB, "chat:ended");
+      clientA2.disconnect();
+      clientA2 = null;
+      const endedB = await endedBPromise;
+      expect(endedB).toEqual({ roomId, reason: "disconnected" });
+    } finally {
+      clientA.disconnect();
+      clientA2?.disconnect();
       clientB.disconnect();
     }
   });

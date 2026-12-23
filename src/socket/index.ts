@@ -3,7 +3,15 @@ import { Server, type Socket } from "socket.io";
 import { z } from "zod";
 import { env } from "../config/env";
 import { prisma } from "../db";
-import { registerChatHandlers } from "./chatHandlers";
+import { FilterEngine } from "../moderation/filters";
+import { IpConnectionLimiter, TokenBucketLimiter } from "../moderation/rateLimit";
+import { registerChatHandlers, tryResumeChatSession } from "./chatHandlers";
+import { defaultPrismaFriendStore, registerFriendHandlers } from "./friendHandlers";
+import {
+  BlockRegistry,
+  defaultPrismaSafetyStore,
+  registerSafetyHandlers,
+} from "./safetyHandlers";
 import { Matchmaker } from "./matchmaker";
 import { hashWithSalt, isBanActive, normalizeIp } from "./security";
 
@@ -14,6 +22,53 @@ const sessionInitSchema = z.object({
 // Track active tabs/sockets per anonymous deviceId so moderation bans disconnect immediately
 const activeSocketsByDevice = new Map<string, Set<string>>();
 const matchmaker = new Matchmaker();
+const filterEngine = new FilterEngine();
+const messageLimiter = new TokenBucketLimiter({ capacity: 5, refillWindowMs: 3_000 });
+const ipConnectionLimiter = new IpConnectionLimiter(5);
+const blockRegistry = new BlockRegistry();
+
+export async function refreshFilterRules() {
+  try {
+    await filterEngine.loadFromDb(prisma, true);
+  } catch (err) {
+    console.error("[filter-rules-refresh-error]", err instanceof Error ? err.message : err);
+  }
+}
+
+export async function refreshBlockRegistry() {
+  try {
+    await blockRegistry.loadFromDb(defaultPrismaSafetyStore);
+  } catch (err) {
+    console.error("[block-registry-refresh-error]", err instanceof Error ? err.message : err);
+  }
+}
+
+// Simple per-IP limiter for session:init to prevent DB row-spam DoS
+const SESSION_INIT_WINDOW_MS = 60_000;
+const SESSION_INIT_MAX_PER_WINDOW = 20;
+const sessionInitAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkSessionInitRateLimit(ipHash: string): boolean {
+  const now = Date.now();
+  const existing = sessionInitAttempts.get(ipHash);
+  if (!existing || existing.resetAt <= now) {
+    sessionInitAttempts.set(ipHash, { count: 1, resetAt: now + SESSION_INIT_WINDOW_MS });
+    return true;
+  }
+  if (existing.count >= SESSION_INIT_MAX_PER_WINDOW) {
+    return false;
+  }
+  existing.count += 1;
+  return true;
+}
+
+function getActiveSocketCount(): number {
+  let count = 0;
+  for (const set of activeSocketsByDevice.values()) {
+    count += set.size;
+  }
+  return count;
+}
 
 export function getLiveMatchStats() {
   return matchmaker.getStats();
@@ -22,6 +77,7 @@ export function getLiveMatchStats() {
 export interface WhisprSocket extends Socket {
   data: {
     deviceId?: string;
+    ipHash?: string;
   };
 }
 
@@ -58,6 +114,11 @@ function unregisterActiveSocket(deviceId: string, socketId: string) {
   if (set.size === 0) {
     activeSocketsByDevice.delete(deviceId);
   }
+}
+
+export function getSocketIdsByDevice(deviceId: string): string[] {
+  const set = activeSocketsByDevice.get(deviceId);
+  return set ? Array.from(set) : [];
 }
 
 export function disconnectDevice(
@@ -114,13 +175,24 @@ export function attachSocketServer(httpServer: http.Server): Server {
   });
 
   const emitPresence = () => {
-    io.emit("presence:count", { onlineCount: io.engine.clientsCount });
+    io.emit("presence:count", { onlineCount: getActiveSocketCount() });
   };
 
-  io.on("connection", (socket: WhisprSocket) => {
-    emitPresence();
+  // Warm DB-backed filter rules and block pairs in the background
+  void refreshFilterRules();
+  void refreshBlockRegistry();
 
+  io.on("connection", (socket: WhisprSocket) => {
     socket.on("session:init", async (rawPayload: unknown) => {
+      // Prevent repeated session:init calls on an already-initialized socket (DB spam DoS)
+      if (socket.data.deviceId) {
+        socket.emit("session:ready", {
+          deviceId: socket.data.deviceId,
+          onlineCount: getActiveSocketCount(),
+        });
+        return;
+      }
+
       const parsed = sessionInitSchema.safeParse(rawPayload);
       if (!parsed.success) {
         socket.emit("safety:warning", {
@@ -134,6 +206,15 @@ export function attachSocketServer(httpServer: http.Server): Server {
         const salt = getHashSalt();
         const secretHash = hashWithSalt(parsed.data.deviceSecret, salt);
         const lastIpHash = hashWithSalt(extractClientIp(socket), salt);
+
+        if (!checkSessionInitRateLimit(lastIpHash)) {
+          socket.emit("safety:warning", {
+            code: "RATE_LIMITED",
+            message: "Too many connection attempts. Please wait a moment.",
+          });
+          socket.disconnect(true);
+          return;
+        }
 
         const device = await prisma.anonymousDevice.upsert({
           where: { secretHash },
@@ -164,13 +245,33 @@ export function attachSocketServer(httpServer: http.Server): Server {
           });
         }
 
+        if (!ipConnectionLimiter.tryAcquire(lastIpHash)) {
+          socket.emit("safety:warning", {
+            code: "TOO_MANY_CONNECTIONS",
+            message: "Too many active connections from your network.",
+          });
+          socket.disconnect(true);
+          return;
+        }
+        socket.data.ipHash = lastIpHash;
+
+        // Refresh DB-backed filter rules lazily (cached by TTL)
+        void filterEngine.loadFromDb(prisma).catch(() => {
+          // Keep last known + built-in rules active if DB read fails transiently
+        });
+
         socket.data.deviceId = device.id;
         registerActiveSocket(device.id, socket.id);
 
+        const onlineCount = getActiveSocketCount();
         socket.emit("session:ready", {
           deviceId: device.id,
-          onlineCount: io.engine.clientsCount,
+          onlineCount,
         });
+        emitPresence();
+
+        // Layer 2: seamlessly restore a room if the user reconnected within the grace window
+        tryResumeChatSession(io, socket, matchmaker);
       } catch (err) {
         console.error("[socket-session-error]", err instanceof Error ? err.message : err);
         socket.emit("safety:warning", {
@@ -181,13 +282,31 @@ export function attachSocketServer(httpServer: http.Server): Server {
     });
 
     socket.on("disconnect", () => {
+      if (socket.data.ipHash) {
+        ipConnectionLimiter.release(socket.data.ipHash);
+      }
       if (socket.data.deviceId) {
         unregisterActiveSocket(socket.data.deviceId, socket.id);
       }
       emitPresence();
     });
 
-    registerChatHandlers(io, socket, matchmaker);
+    registerChatHandlers(io, socket, matchmaker, blockRegistry.isBlocked, {
+      filterEngine,
+      messageLimiter,
+    });
+
+    registerFriendHandlers(io, socket, matchmaker, {
+      store: defaultPrismaFriendStore,
+      getSocketIdsByDevice,
+      filterEngine,
+      messageLimiter,
+    });
+
+    registerSafetyHandlers(io, socket, matchmaker, {
+      store: defaultPrismaSafetyStore,
+      blockRegistry,
+    });
   });
 
   return io;

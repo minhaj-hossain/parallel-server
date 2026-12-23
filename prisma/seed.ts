@@ -12,8 +12,12 @@ const DEFAULT_FILTER_RULES: Array<{
   pattern: string;
   action: FilterAction;
 }> = [
-  // Catch common URLs and phishing links
-  { type: FilterType.LINK, pattern: "https?://|www\\.", action: FilterAction.MASK },
+  // Catch common URLs, invite links, shorteners, and phishing links
+  {
+    type: FilterType.LINK,
+    pattern: "https?://|www\\.|\\b(?:t\\.me|wa\\.me|bit\\.ly|tinyurl\\.com|discord\\.gg)/\\S+",
+    action: FilterAction.MASK,
+  },
   // Catch Bangladesh mobile numbers (013-019XXXXXXXX, with optional +88 / spaces / dashes)
   {
     type: FilterType.REGEX,

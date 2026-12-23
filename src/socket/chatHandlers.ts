@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { Server } from "socket.io";
 import { z } from "zod";
+import { FilterEngine } from "../moderation/filters";
+import { TokenBucketLimiter } from "../moderation/rateLimit";
 import type { WhisprSocket } from "./index";
 import type { IsBlockedFn, LanguagePreference, Matchmaker } from "./matchmaker";
 
@@ -24,6 +26,72 @@ const typingSchema = z.object({
   roomId: z.string().min(1).max(128),
   isTyping: z.boolean(),
 });
+
+const DEFAULT_RECONNECT_GRACE_MS = 15_000;
+
+// Keep grace timers scoped per Matchmaker instance so tests stay isolated
+const reconnectTimersByMatchmaker = new WeakMap<
+  Matchmaker,
+  Map<string, ReturnType<typeof setTimeout>>
+>();
+
+function getTimerMap(matchmaker: Matchmaker) {
+  let map = reconnectTimersByMatchmaker.get(matchmaker);
+  if (!map) {
+    map = new Map();
+    reconnectTimersByMatchmaker.set(matchmaker, map);
+  }
+  return map;
+}
+
+function clearReconnectTimer(matchmaker: Matchmaker, deviceId: string) {
+  const map = getTimerMap(matchmaker);
+  const existing = map.get(deviceId);
+  if (existing) {
+    clearTimeout(existing);
+    map.delete(deviceId);
+  }
+}
+
+export interface ChatHandlerOptions {
+  reconnectGraceMs?: number;
+  filterEngine?: FilterEngine;
+  messageLimiter?: TokenBucketLimiter;
+}
+
+/**
+ * Attempts to re-attach a freshly initialized socket to its held room
+ * if it reconnected within the grace window.
+ */
+export function tryResumeChatSession(
+  io: Server,
+  socket: WhisprSocket,
+  matchmaker: Matchmaker
+): boolean {
+  const deviceId = socket.data.deviceId;
+  if (!deviceId) return false;
+
+  const resumed = matchmaker.resumeRoomForDevice(deviceId, socket.id);
+  if (!resumed) return false;
+
+  clearReconnectTimer(matchmaker, deviceId);
+  socket.join(resumed.room.roomId);
+
+  socket.emit("chat:resumed", {
+    roomId: resumed.room.roomId,
+    partnerAlias: "Stranger",
+    isFriend: false,
+  });
+
+  if (resumed.partner.socketId) {
+    const partnerSocket = io.sockets.sockets.get(resumed.partner.socketId);
+    partnerSocket?.emit("partner:reconnected", {
+      roomId: resumed.room.roomId,
+    });
+  }
+
+  return true;
+}
 
 function joinMatch(
   io: Server,
@@ -53,8 +121,8 @@ function joinMatch(
   }
 
   const { room } = result;
-  const socketA = io.sockets.sockets.get(room.a.socketId);
-  const socketB = io.sockets.sockets.get(room.b.socketId);
+  const socketA = room.a.socketId ? io.sockets.sockets.get(room.a.socketId) : undefined;
+  const socketB = room.b.socketId ? io.sockets.sockets.get(room.b.socketId) : undefined;
 
   socketA?.join(room.roomId);
   socketB?.join(room.roomId);
@@ -80,7 +148,12 @@ function endActiveRoom(
   const ended = matchmaker.endRoom(socket.id);
   if (!ended) return false;
 
-  const partnerSocket = io.sockets.sockets.get(ended.partner.socketId);
+  clearReconnectTimer(matchmaker, ended.room.a.deviceId);
+  clearReconnectTimer(matchmaker, ended.room.b.deviceId);
+
+  const partnerSocket = ended.partner.socketId
+    ? io.sockets.sockets.get(ended.partner.socketId)
+    : undefined;
   socket.leave(ended.room.roomId);
   partnerSocket?.leave(ended.room.roomId);
 
@@ -97,8 +170,13 @@ export function registerChatHandlers(
   io: Server,
   socket: WhisprSocket,
   matchmaker: Matchmaker,
-  isBlocked: IsBlockedFn = () => false
+  isBlocked: IsBlockedFn = () => false,
+  options: ChatHandlerOptions = {}
 ) {
+  const reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
+  const filterEngine = options.filterEngine;
+  const messageLimiter = options.messageLimiter;
+
   socket.on("queue:join", (rawPayload: unknown) => {
     const parsed = queueJoinSchema.safeParse(rawPayload ?? {});
     if (!parsed.success) {
@@ -126,10 +204,58 @@ export function registerChatHandlers(
       return;
     }
 
-    // Security check: ensure sender actually belongs to this room (prevents room spoofing)
+    // Security check: ensure sender actually belongs to this room (prevents room spoofing).
+    // Never silently drop — inform the sender so messages never hang on "Sending…".
     const active = matchmaker.getRoomBySocket(socket.id);
     if (!active || active.roomId !== parsed.data.roomId) {
+      socket.emit("chat:message:failed", {
+        roomId: parsed.data.roomId,
+        tempId: parsed.data.tempId,
+        reason: "room_ended",
+      });
+      socket.emit("chat:ended", {
+        roomId: parsed.data.roomId,
+        reason: "disconnected",
+      });
       return;
+    }
+
+    // Rate limit per socket (default 5 messages / 3 seconds)
+    if (messageLimiter) {
+      const decision = messageLimiter.consume(socket.id);
+      if (!decision.allowed) {
+        socket.emit("safety:warning", {
+          code: "RATE_LIMITED",
+          message: "You're sending messages too fast. Please slow down.",
+        });
+        socket.emit("chat:message:failed", {
+          roomId: parsed.data.roomId,
+          tempId: parsed.data.tempId,
+          reason: "rate_limited",
+        });
+        return;
+      }
+    }
+
+    // Content moderation filter (links, BD phone numbers, DB-backed word/regex rules)
+    let outgoingText = parsed.data.text;
+    let wasFiltered = false;
+    if (filterEngine) {
+      const check = filterEngine.evaluate(outgoingText);
+      if (check.blocked) {
+        socket.emit("safety:warning", {
+          code: "MESSAGE_BLOCKED",
+          message: "Your message was blocked by our safety filter.",
+        });
+        socket.emit("chat:message:failed", {
+          roomId: parsed.data.roomId,
+          tempId: parsed.data.tempId,
+          reason: "blocked",
+        });
+        return;
+      }
+      outgoingText = check.text;
+      wasFiltered = check.filtered;
     }
 
     const messageId = randomUUID();
@@ -140,8 +266,9 @@ export function registerChatHandlers(
       id: messageId,
       tempId: parsed.data.tempId,
       sender: "me",
-      text: parsed.data.text,
+      text: outgoingText,
       sentAt,
+      ...(wasFiltered ? { filtered: true } : {}),
     });
 
     socket.to(parsed.data.roomId).emit("chat:message", {
@@ -149,8 +276,9 @@ export function registerChatHandlers(
       id: messageId,
       tempId: parsed.data.tempId,
       sender: "stranger",
-      text: parsed.data.text,
+      text: outgoingText,
       sentAt,
+      ...(wasFiltered ? { filtered: true } : {}),
     });
   });
 
@@ -181,6 +309,9 @@ export function registerChatHandlers(
     );
     if (ended) {
       joinMatch(io, socket, matchmaker, "any", isBlocked);
+    } else {
+      // Stale room on client: re-queue cleanly instead of doing nothing
+      joinMatch(io, socket, matchmaker, "any", isBlocked);
     }
   });
 
@@ -188,7 +319,7 @@ export function registerChatHandlers(
     const parsed = roomActionSchema.safeParse(rawPayload);
     if (!parsed.success) return;
 
-    endActiveRoom(
+    const ended = endActiveRoom(
       io,
       socket,
       matchmaker,
@@ -196,17 +327,63 @@ export function registerChatHandlers(
       "you_left",
       "stranger_left"
     );
+    if (!ended) {
+      socket.emit("chat:ended", {
+        roomId: parsed.data.roomId,
+        reason: "disconnected",
+      });
+    }
   });
 
   socket.on("disconnect", () => {
-    const ended = matchmaker.handleDisconnect(socket.id);
-    if (!ended) return;
+    messageLimiter?.remove(socket.id);
+    const held = matchmaker.holdRoomForReconnect(socket.id);
+    if (!held) return;
 
-    const partnerSocket = io.sockets.sockets.get(ended.partner.socketId);
-    partnerSocket?.leave(ended.room.roomId);
-    partnerSocket?.emit("chat:ended", {
-      roomId: ended.room.roomId,
-      reason: "disconnected",
+    if (held.bothDisconnected) {
+      clearReconnectTimer(matchmaker, held.room.a.deviceId);
+      clearReconnectTimer(matchmaker, held.room.b.deviceId);
+      return;
+    }
+
+    const partnerSocket = held.partner.socketId
+      ? io.sockets.sockets.get(held.partner.socketId)
+      : undefined;
+
+    if (reconnectGraceMs <= 0) {
+      matchmaker.endRoomById(held.room.roomId);
+      partnerSocket?.leave(held.room.roomId);
+      partnerSocket?.emit("chat:ended", {
+        roomId: held.room.roomId,
+        reason: "disconnected",
+      });
+      return;
+    }
+
+    partnerSocket?.emit("partner:reconnecting", {
+      roomId: held.room.roomId,
+      graceMs: reconnectGraceMs,
     });
+
+    const disconnectedDeviceId = held.disconnected.deviceId;
+    clearReconnectTimer(matchmaker, disconnectedDeviceId);
+
+    const timer = setTimeout(() => {
+      getTimerMap(matchmaker).delete(disconnectedDeviceId);
+      const endedRoom = matchmaker.endRoomById(held.room.roomId);
+      if (!endedRoom) return;
+
+      const remainingPartner = endedRoom.a.socketId ?? endedRoom.b.socketId;
+      if (remainingPartner) {
+        const remainingSocket = io.sockets.sockets.get(remainingPartner);
+        remainingSocket?.leave(endedRoom.roomId);
+        remainingSocket?.emit("chat:ended", {
+          roomId: endedRoom.roomId,
+          reason: "disconnected",
+        });
+      }
+    }, reconnectGraceMs);
+
+    getTimerMap(matchmaker).set(disconnectedDeviceId, timer);
   });
 }

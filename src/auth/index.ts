@@ -45,6 +45,7 @@ export const auth = betterAuth({
     useSecureCookies: env.isProduction,
     defaultCookieAttributes: {
       httpOnly: true,
+      // Kept "lax" because Phase 5 staff REST calls will proxy via Next.js rewrites (first-party cookies).
       sameSite: "lax",
       secure: env.isProduction,
     },
