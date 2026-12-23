@@ -71,7 +71,10 @@ function getActiveSocketCount(): number {
 }
 
 export function getLiveMatchStats() {
-  return matchmaker.getStats();
+  return {
+    onlineCount: getActiveSocketCount(),
+    ...matchmaker.getStats(),
+  };
 }
 
 export interface WhisprSocket extends Socket {

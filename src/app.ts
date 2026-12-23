@@ -5,9 +5,17 @@ import { rateLimit } from "express-rate-limit";
 import helmet from "helmet";
 import { auth } from "./auth";
 import { env } from "./config/env";
+import { requireAdmin, requireStaff } from "./middleware/rbac";
+import { createAdminRouter } from "./routes/admin";
 import { healthRouter } from "./routes/health";
+import { createModRouter } from "./routes/mod";
+import { getLiveMatchStats, refreshFilterRules } from "./socket";
 
-export function createApp() {
+export interface CreateAppOptions {
+  onBanDevice?: (deviceId: string, reason: string, expiresAt: Date | null) => void;
+}
+
+export function createApp(options: CreateAppOptions = {}) {
   const app = express();
 
   // Hide framework fingerprint header
@@ -67,6 +75,23 @@ export function createApp() {
 
   // Routes
   app.use(healthRouter);
+  app.use(
+    "/api/mod",
+    createModRouter({
+      requireStaff,
+      getLiveStats: getLiveMatchStats,
+      onBanDevice: (deviceId, reason, expiresAt) => {
+        options.onBanDevice?.(deviceId, reason, expiresAt);
+      },
+      refreshFilters: refreshFilterRules,
+    })
+  );
+  app.use(
+    "/api/admin",
+    createAdminRouter({
+      requireAdmin,
+    })
+  );
 
   // Generic 404 handler (do not leak route structure)
   app.use((_req: Request, res: Response) => {
