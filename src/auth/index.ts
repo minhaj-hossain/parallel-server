@@ -7,11 +7,15 @@ if (env.isProduction && !env.BETTER_AUTH_SECRET) {
   throw new Error("BETTER_AUTH_SECRET must be set in production");
 }
 
+// Always strip any accidental path from BETTER_AUTH_URL so BetterAuth always mounts at /api/auth
+const authBaseURL = new URL(env.BETTER_AUTH_URL).origin;
+
 export const auth = betterAuth({
   database: prismaAdapter(prisma, {
     provider: "postgresql",
   }),
-  baseURL: env.BETTER_AUTH_URL,
+  baseURL: authBaseURL,
+  basePath: "/api/auth",
   secret: env.BETTER_AUTH_SECRET,
   trustedOrigins: env.CORS_ORIGINS,
   emailAndPassword: {
