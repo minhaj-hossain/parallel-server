@@ -304,4 +304,55 @@ describe("Socket.IO 1-on-1 chat integration", () => {
       clientB.disconnect();
     }
   });
+
+  it("relays read receipts (chat:seen) to the sender and ignores self-forged or stale receipts", async () => {
+    const clientA = createClient(url, { auth: { deviceId: "seen-a" }, transports: ["websocket"] });
+    const clientB = createClient(url, { auth: { deviceId: "seen-b" }, transports: ["websocket"] });
+
+    try {
+      await Promise.all([waitForEvent(clientA, "connect"), waitForEvent(clientB, "connect")]);
+
+      const matchA = waitForEvent<{ roomId: string }>(clientA, "chat:matched");
+      const matchB = waitForEvent<{ roomId: string }>(clientB, "chat:matched");
+      clientA.emit("queue:join", { language: "any" });
+      clientB.emit("queue:join", { language: "any" });
+      const [{ roomId }] = await Promise.all([matchA, matchB]);
+
+      const sentAPromise = waitForEvent<{ id: string }>(clientA, "chat:message");
+      clientA.emit("chat:message", { roomId, tempId: "seen-tmp-1", text: "Ping" });
+      const sentA = await sentAPromise;
+
+      // 1. A tries to forge "seen" on A's own message -> ignored (B never gets it)
+      let forged = false;
+      clientB.once("chat:seen", () => {
+        forged = true;
+      });
+      clientA.emit("chat:seen", { roomId, messageId: sentA.id });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(forged).toBe(false);
+
+      // 2. B marks A's message seen -> A receives chat:seen with seenAt
+      const seenPromise = waitForEvent<{ roomId: string; messageId: string; seenAt: string }>(
+        clientA,
+        "chat:seen"
+      );
+      clientB.emit("chat:seen", { roomId, messageId: sentA.id });
+      const seen = await seenPromise;
+      expect(seen.roomId).toBe(roomId);
+      expect(seen.messageId).toBe(sentA.id);
+      expect(seen.seenAt).toBeTruthy();
+
+      // 3. Stale roomId -> silently ignored
+      let leaked = false;
+      clientA.once("chat:seen", () => {
+        leaked = true;
+      });
+      clientB.emit("chat:seen", { roomId: "wrong-room", messageId: sentA.id });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(leaked).toBe(false);
+    } finally {
+      clientA.disconnect();
+      clientB.disconnect();
+    }
+  });
 });

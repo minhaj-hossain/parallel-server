@@ -34,6 +34,11 @@ const editMessageSchema = z.object({
   text: z.string().trim().min(1).max(1000),
 });
 
+const seenSchema = z.object({
+  roomId: z.string().min(1).max(128),
+  messageId: z.string().min(1).max(128),
+});
+
 const DEFAULT_RECONNECT_GRACE_MS = 25_000;
 export const DEFAULT_EDIT_WINDOW_MS = 5 * 60_000;
 const MAX_TRACKED_MESSAGES_PER_ROOM = 200;
@@ -475,6 +480,25 @@ export function registerChatHandlers(
     socket.to(parsed.data.roomId).emit("chat:typing", {
       roomId: parsed.data.roomId,
       isTyping: parsed.data.isTyping,
+    });
+  });
+
+  socket.on("chat:seen", (rawPayload: unknown) => {
+    const parsed = seenSchema.safeParse(rawPayload);
+    if (!parsed.success) return;
+
+    const callerDeviceId = socket.data.deviceId;
+    const active = matchmaker.getRoomBySocket(socket.id);
+    if (!callerDeviceId || !active || active.roomId !== parsed.data.roomId) return;
+
+    const meta = getMessageMeta(matchmaker, parsed.data.roomId, parsed.data.messageId);
+    // Prevent forging "seen" receipts on your own messages or unknown IDs
+    if (!meta || meta.senderDeviceId === callerDeviceId) return;
+
+    socket.to(parsed.data.roomId).emit("chat:seen", {
+      roomId: parsed.data.roomId,
+      messageId: parsed.data.messageId,
+      seenAt: new Date().toISOString(),
     });
   });
 
