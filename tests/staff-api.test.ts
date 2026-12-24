@@ -92,12 +92,60 @@ function createTestHarness() {
         openReports: Array.from(reports.values()).filter((r) => r.status === ReportStatus.OPEN).length,
         activeBans: Array.from(devices.values()).filter((d) => d.isBanned).length,
         enabledFilters: Array.from(filters.values()).filter((f) => f.enabled).length,
+        disabledFilters: Array.from(filters.values()).filter((f) => !f.enabled).length,
         totalFriendships: 3,
       };
     },
-    async listReports({ status, limit }) {
-      const list = Array.from(reports.values()).filter((r) => !status || r.status === status);
-      return list.slice(0, limit);
+    async getAnalytics() {
+      const allReports = Array.from(reports.values()).sort(
+        (a, b) => b.createdAt.getTime() - a.createdAt.getTime()
+      );
+      return {
+        trend: [],
+        reportStatus: {
+          open: allReports.filter((r) => r.status === ReportStatus.OPEN).length,
+          resolved: allReports.filter((r) => r.status === ReportStatus.RESOLVED).length,
+          dismissed: allReports.filter((r) => r.status === ReportStatus.DISMISSED).length,
+        },
+        recentReports: allReports.slice(0, 6).map((r) => ({
+          id: r.id,
+          reason: r.reason,
+          status: r.status,
+          reportedId: r.reportedId,
+          createdAt: r.createdAt,
+        })),
+        recentOpenReports: allReports
+          .filter((r) => r.status === ReportStatus.OPEN)
+          .slice(0, 10)
+          .map((r) => ({
+            id: r.id,
+            reason: r.reason,
+            status: r.status,
+            reportedId: r.reportedId,
+            createdAt: r.createdAt,
+          })),
+      };
+    },
+    async listReports({ status, q, limit, offset = 0 }) {
+      const query = q?.trim().toLowerCase();
+      const filtered = Array.from(reports.values()).filter((r) => {
+        if (status && r.status !== status) return false;
+        if (
+          query &&
+          !r.reason.toLowerCase().includes(query) &&
+          !r.reportedId.toLowerCase().includes(query) &&
+          !r.reporterId.toLowerCase().includes(query)
+        ) {
+          return false;
+        }
+        return true;
+      });
+      const slice = filtered.slice(offset, offset + limit);
+      return {
+        reports: slice,
+        total: filtered.length,
+        hasMore: offset + slice.length < filtered.length,
+      };
     },
     async findReportById(id) {
       return reports.get(id) ?? null;
@@ -113,7 +161,7 @@ function createTestHarness() {
     },
     async findDeviceById(deviceId) {
       const d = devices.get(deviceId);
-      return d ? { id: d.id } : null;
+      return d ? { id: d.id, isBanned: d.isBanned, banReason: d.banReason } : null;
     },
     async banDevice(deviceId, data) {
       const existing = devices.get(deviceId)!;
@@ -194,28 +242,45 @@ function createTestHarness() {
     async revokeStaffSessions(userId) {
       revokedSessionsFor.push(userId);
     },
-    async listAuditLogs({ action, limit }) {
-      return auditLogs
-        .filter((e) => !action || e.action === action)
-        .slice(0, limit)
-        .map((e, idx) => {
-          const actor = staffUsers.get(e.actorId);
-          return {
-            id: `aud-${idx + 1}`,
-            actorId: e.actorId,
-            actorRole: e.actorRole,
-            action: e.action,
-            targetType: e.targetType,
-            targetId: e.targetId ?? null,
-            metaJson: e.meta ?? null,
-            createdAt: now,
-            actor: {
-              name: actor?.name ?? "Unknown",
-              email: actor?.email ?? "unknown@whispr.test",
-              role: e.actorRole,
-            },
-          };
-        });
+    async listAuditLogs({ action, q, limit, offset = 0 }) {
+      const query = q?.trim().toLowerCase();
+      const mapped = auditLogs.map((e, idx) => {
+        const actor = staffUsers.get(e.actorId);
+        return {
+          id: `aud-${idx + 1}`,
+          actorId: e.actorId,
+          actorRole: e.actorRole,
+          action: e.action,
+          targetType: e.targetType,
+          targetId: e.targetId ?? null,
+          metaJson: e.meta ?? null,
+          createdAt: now,
+          actor: {
+            name: actor?.name ?? "Unknown",
+            email: actor?.email ?? "unknown@whispr.test",
+            role: e.actorRole,
+          },
+        };
+      });
+      const filtered = mapped.filter((entry) => {
+        if (action && entry.action !== action) return false;
+        if (
+          query &&
+          !entry.action.toLowerCase().includes(query) &&
+          !entry.actor.name.toLowerCase().includes(query) &&
+          !entry.actor.email.toLowerCase().includes(query) &&
+          !(entry.targetId ?? "").toLowerCase().includes(query)
+        ) {
+          return false;
+        }
+        return true;
+      });
+      const slice = filtered.slice(offset, offset + limit);
+      return {
+        logs: slice,
+        total: filtered.length,
+        hasMore: offset + slice.length < filtered.length,
+      };
     },
   };
 
@@ -345,6 +410,48 @@ describe("Staff REST APIs (/api/mod & /api/admin)", () => {
     expect(unbanRes.status).toBe(200);
     expect(harness.unbannedIds).toEqual(["dev-bad"]);
     expect(harness.auditLogs.some((a) => a.action === "device.unban")).toBe(true);
+
+    // Unbanning again when not banned returns 409 Conflict
+    const secondUnban = await api("/api/mod/bans/dev-bad", { method: "DELETE" }, "mod-1");
+    expect(secondUnban.status).toBe(409);
+
+    // Double-resolving an already-resolved report returns 409 Conflict
+    const doubleResolve = await api(
+      "/api/mod/reports/rep-1",
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status: "DISMISSED", banDevice: false }),
+      },
+      "mod-1"
+    );
+    expect(doubleResolve.status).toBe(409);
+
+    // Manual ban trims deviceId whitespace
+    const trimmedBan = await api(
+      "/api/mod/bans",
+      {
+        method: "POST",
+        body: JSON.stringify({ deviceId: "  dev-bad  ", reason: "Abuse", durationHours: 12 }),
+      },
+      "mod-1"
+    );
+    expect(trimmedBan.status).toBe(201);
+    expect(harness.disconnected.at(-1)?.deviceId).toBe("dev-bad");
+
+    // Server-side search and pagination on reports
+    const filteredReports = await api("/api/mod/reports?q=spam&limit=10&offset=0", {}, "mod-1");
+    expect(filteredReports.status).toBe(200);
+    expect(filteredReports.body.total).toBe(1);
+    expect(filteredReports.body.hasMore).toBe(false);
+
+    const emptySearch = await api("/api/mod/reports?q=nonexistent", {}, "mod-1");
+    expect(emptySearch.status).toBe(200);
+    expect(emptySearch.body.total).toBe(0);
+
+    // recentOpenReports excludes closed reports
+    const afterStats = await api("/api/mod/stats", {}, "mod-1");
+    const analytics = afterStats.body.analytics as { recentOpenReports: unknown[] };
+    expect(analytics.recentOpenReports).toHaveLength(0);
 
     // Reject unsafe ReDoS regex
     const badFilter = await api(

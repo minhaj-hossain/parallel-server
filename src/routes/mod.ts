@@ -8,7 +8,9 @@ import { compileFilterRule } from "../moderation/filters";
 
 const reportListQuerySchema = z.object({
   status: z.enum(["OPEN", "RESOLVED", "DISMISSED"]).optional(),
+  q: z.string().trim().max(120).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
 });
 
 const resolveReportSchema = z.object({
@@ -19,7 +21,7 @@ const resolveReportSchema = z.object({
 });
 
 const createBanSchema = z.object({
-  deviceId: z.string().min(1).max(128),
+  deviceId: z.string().trim().min(1).max(128),
   reason: z.string().trim().min(1).max(300),
   durationHours: z.number().int().min(1).max(24 * 365).nullable().optional(),
 });
@@ -41,6 +43,7 @@ export interface ModStatsDb {
   openReports: number;
   activeBans: number;
   enabledFilters: number;
+  disabledFilters: number;
   totalFriendships: number;
 }
 
@@ -51,6 +54,14 @@ export interface DailyMetricPoint {
   reports: number;
 }
 
+export interface RecentReportSummary {
+  id: string;
+  reason: string;
+  status: ReportStatus;
+  reportedId: string;
+  createdAt: Date;
+}
+
 export interface ModAnalytics {
   trend: DailyMetricPoint[];
   reportStatus: {
@@ -58,13 +69,8 @@ export interface ModAnalytics {
     resolved: number;
     dismissed: number;
   };
-  recentReports: Array<{
-    id: string;
-    reason: string;
-    status: ReportStatus;
-    reportedId: string;
-    createdAt: Date;
-  }>;
+  recentReports: RecentReportSummary[];
+  recentOpenReports: RecentReportSummary[];
 }
 
 export interface ModReportRecord {
@@ -75,8 +81,25 @@ export interface ModReportRecord {
   snapshotJson: unknown;
   status: ReportStatus;
   reviewedById: string | null;
+  reviewedBy?: {
+    name: string;
+    email: string;
+  } | null;
   resolvedAt: Date | null;
   createdAt: Date;
+}
+
+export interface PaginatedReports {
+  reports: ModReportRecord[];
+  total: number;
+  hasMore: boolean;
+}
+
+export interface ResolveReportTxResult {
+  conflict: boolean;
+  report: ModReportRecord | null;
+  banned: boolean;
+  reportedId: string | null;
 }
 
 export interface BannedDeviceRecord {
@@ -101,12 +124,26 @@ export interface FilterRuleRecord {
 export interface ModStore {
   getStatsCounts(): Promise<ModStatsDb>;
   getAnalytics?(): Promise<ModAnalytics>;
-  listReports(filter: { status?: ReportStatus; limit: number }): Promise<ModReportRecord[]>;
+  listReports(filter: {
+    status?: ReportStatus;
+    q?: string;
+    limit: number;
+    offset?: number;
+  }): Promise<PaginatedReports>;
   findReportById(id: string): Promise<ModReportRecord | null>;
   updateReport(
     id: string,
     data: { status: ReportStatus; reviewedById: string; resolvedAt: Date }
   ): Promise<ModReportRecord>;
+  resolveReportWithOptionalBan?(input: {
+    reportId: string;
+    status: ReportStatus;
+    reviewedById: string;
+    resolvedAt: Date;
+    banDevice: boolean;
+    banReason?: string;
+    banExpiresAt?: Date | null;
+  }): Promise<ResolveReportTxResult>;
   listActiveBans(): Promise<BannedDeviceRecord[]>;
   findDeviceById(
     deviceId: string
@@ -134,18 +171,20 @@ export interface ModStore {
 export const defaultPrismaModStore: ModStore = {
   async getStatsCounts() {
     const now = new Date();
-    const [openReports, activeBans, enabledFilters, totalFriendships] = await Promise.all([
-      prisma.report.count({ where: { status: ReportStatus.OPEN } }),
-      prisma.anonymousDevice.count({
-        where: {
-          isBanned: true,
-          OR: [{ banExpiresAt: null }, { banExpiresAt: { gt: now } }],
-        },
-      }),
-      prisma.filterRule.count({ where: { enabled: true } }),
-      prisma.friendship.count(),
-    ]);
-    return { openReports, activeBans, enabledFilters, totalFriendships };
+    const [openReports, activeBans, enabledFilters, disabledFilters, totalFriendships] =
+      await Promise.all([
+        prisma.report.count({ where: { status: ReportStatus.OPEN } }),
+        prisma.anonymousDevice.count({
+          where: {
+            isBanned: true,
+            OR: [{ banExpiresAt: null }, { banExpiresAt: { gt: now } }],
+          },
+        }),
+        prisma.filterRule.count({ where: { enabled: true } }),
+        prisma.filterRule.count({ where: { enabled: false } }),
+        prisma.friendship.count(),
+      ]);
+    return { openReports, activeBans, enabledFilters, disabledFilters, totalFriendships };
   },
   async getAnalytics() {
     const days = 7;
@@ -153,50 +192,75 @@ export const defaultPrismaModStore: ModStore = {
     const startOfToday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const since = new Date(startOfToday.getTime() - (days - 1) * 86_400_000);
 
-    const [reports, devices, statusGroups, recentReports] = await Promise.all([
-      prisma.report.findMany({
-        where: { createdAt: { gte: since } },
-        select: { createdAt: true },
-      }),
-      prisma.anonymousDevice.findMany({
-        where: { createdAt: { gte: since } },
-        select: { createdAt: true },
-      }),
-      prisma.report.groupBy({
-        by: ["status"],
-        _count: { _all: true },
-      }),
-      prisma.report.findMany({
-        orderBy: { createdAt: "desc" },
-        take: 6,
-        select: {
-          id: true,
-          reason: true,
-          status: true,
-          reportedId: true,
-          createdAt: true,
-        },
-      }),
-    ]);
+    type DailyCountRow = { day: Date; count: bigint | number };
+
+    const [reportDailyRows, deviceDailyRows, statusGroups, recentReports, recentOpenReports] =
+      await Promise.all([
+        prisma.$queryRaw<DailyCountRow[]>`
+          SELECT DATE_TRUNC('day', "createdAt" AT TIME ZONE 'UTC') AS day, COUNT(*)::bigint AS count
+          FROM "reports"
+          WHERE "createdAt" >= ${since}
+          GROUP BY day
+          ORDER BY day ASC
+        `,
+        prisma.$queryRaw<DailyCountRow[]>`
+          SELECT DATE_TRUNC('day', "createdAt" AT TIME ZONE 'UTC') AS day, COUNT(*)::bigint AS count
+          FROM "anonymous_devices"
+          WHERE "createdAt" >= ${since}
+          GROUP BY day
+          ORDER BY day ASC
+        `,
+        prisma.report.groupBy({
+          by: ["status"],
+          _count: { _all: true },
+        }),
+        prisma.report.findMany({
+          orderBy: { createdAt: "desc" },
+          take: 6,
+          select: {
+            id: true,
+            reason: true,
+            status: true,
+            reportedId: true,
+            createdAt: true,
+          },
+        }),
+        prisma.report.findMany({
+          where: { status: ReportStatus.OPEN },
+          orderBy: { createdAt: "desc" },
+          take: 10,
+          select: {
+            id: true,
+            reason: true,
+            status: true,
+            reportedId: true,
+            createdAt: true,
+          },
+        }),
+      ]);
 
     const buckets = new Map<string, DailyMetricPoint>();
     for (let i = 0; i < days; i += 1) {
       const d = new Date(since.getTime() + i * 86_400_000);
       const dateKey = d.toISOString().slice(0, 10);
-      const label = d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+      const label = d.toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+        timeZone: "UTC",
+      });
       buckets.set(dateKey, { date: dateKey, label, devices: 0, reports: 0 });
     }
 
-    for (const row of devices) {
-      const key = row.createdAt.toISOString().slice(0, 10);
+    for (const row of deviceDailyRows) {
+      const key = new Date(row.day).toISOString().slice(0, 10);
       const bucket = buckets.get(key);
-      if (bucket) bucket.devices += 1;
+      if (bucket) bucket.devices = Number(row.count);
     }
 
-    for (const row of reports) {
-      const key = row.createdAt.toISOString().slice(0, 10);
+    for (const row of reportDailyRows) {
+      const key = new Date(row.day).toISOString().slice(0, 10);
       const bucket = buckets.get(key);
-      if (bucket) bucket.reports += 1;
+      if (bucket) bucket.reports = Number(row.count);
     }
 
     const reportStatus = { open: 0, resolved: 0, dismissed: 0 };
@@ -210,20 +274,114 @@ export const defaultPrismaModStore: ModStore = {
       trend: Array.from(buckets.values()),
       reportStatus,
       recentReports,
+      recentOpenReports,
     };
   },
-  listReports({ status, limit }) {
-    return prisma.report.findMany({
-      where: status ? { status } : undefined,
-      orderBy: { createdAt: "desc" },
-      take: limit,
-    });
+  async listReports({ status, q, limit, offset = 0 }) {
+    const trimmedQ = q?.trim();
+    const where = {
+      ...(status ? { status } : {}),
+      ...(trimmedQ
+        ? {
+            OR: [
+              { reason: { contains: trimmedQ, mode: "insensitive" as const } },
+              { reportedId: { contains: trimmedQ, mode: "insensitive" as const } },
+              { reporterId: { contains: trimmedQ, mode: "insensitive" as const } },
+            ],
+          }
+        : {}),
+    };
+
+    const [reports, total] = await Promise.all([
+      prisma.report.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        skip: offset,
+        take: limit,
+        include: {
+          reviewedBy: {
+            select: { name: true, email: true },
+          },
+        },
+      }),
+      prisma.report.count({ where }),
+    ]);
+
+    return {
+      reports,
+      total,
+      hasMore: offset + reports.length < total,
+    };
   },
   findReportById(id) {
-    return prisma.report.findUnique({ where: { id } });
+    return prisma.report.findUnique({
+      where: { id },
+      include: {
+        reviewedBy: {
+          select: { name: true, email: true },
+        },
+      },
+    });
   },
   updateReport(id, data) {
-    return prisma.report.update({ where: { id }, data });
+    return prisma.report.update({
+      where: { id },
+      data,
+      include: {
+        reviewedBy: {
+          select: { name: true, email: true },
+        },
+      },
+    });
+  },
+  async resolveReportWithOptionalBan(input) {
+    return prisma.$transaction(async (tx) => {
+      const claim = await tx.report.updateMany({
+        where: {
+          id: input.reportId,
+          status: ReportStatus.OPEN,
+        },
+        data: {
+          status: input.status,
+          reviewedById: input.reviewedById,
+          resolvedAt: input.resolvedAt,
+        },
+      });
+
+      if (claim.count === 0) {
+        return { conflict: true, report: null, banned: false, reportedId: null };
+      }
+
+      const report = await tx.report.findUniqueOrThrow({
+        where: { id: input.reportId },
+        include: {
+          reviewedBy: {
+            select: { name: true, email: true },
+          },
+        },
+      });
+
+      let banned = false;
+      if (input.banDevice) {
+        const device = await tx.anonymousDevice.findUnique({
+          where: { id: report.reportedId },
+          select: { id: true },
+        });
+        if (device) {
+          await tx.anonymousDevice.update({
+            where: { id: report.reportedId },
+            data: {
+              isBanned: true,
+              banReason: input.banReason ?? `Banned from report: ${report.reason}`,
+              banExpiresAt: input.banExpiresAt ?? null,
+            },
+          });
+          banned = true;
+        }
+      }
+
+      return { conflict: false, report, banned, reportedId: report.reportedId };
+    });
   },
   listActiveBans() {
     // Explicit select: NEVER return secretHash or lastIpHash to staff UI
@@ -353,11 +511,13 @@ export function createModRouter(deps: ModRouterDeps) {
         handleZodError(res, "Invalid report query parameters.");
         return;
       }
-      const reports = await store.listReports({
+      const result = await store.listReports({
         status: parsed.data.status as ReportStatus | undefined,
+        q: parsed.data.q || undefined,
         limit: parsed.data.limit,
+        offset: parsed.data.offset,
       });
-      res.json({ reports });
+      res.json(result);
     } catch (err) {
       next(err);
     }
@@ -384,38 +544,66 @@ export function createModRouter(deps: ModRouterDeps) {
         return;
       }
 
-      const updated = await store.updateReport(id, {
-        status: parsed.data.status as ReportStatus,
-        reviewedById: staff.id,
-        resolvedAt: new Date(),
-      });
+      if (existing.status !== ReportStatus.OPEN) {
+        res.status(409).json({ error: "Report has already been reviewed." });
+        return;
+      }
 
+      const reason = parsed.data.banReason ?? `Banned from report: ${existing.reason}`;
+      const expiresAt = computeExpiry(parsed.data.banDurationHours);
+      const resolvedAt = new Date();
+
+      let updated: ModReportRecord;
       let banned = false;
-      if (parsed.data.banDevice) {
-        const reason = parsed.data.banReason ?? `Banned from report: ${existing.reason}`;
-        const expiresAt = computeExpiry(parsed.data.banDurationHours);
-        const device = await store.findDeviceById(existing.reportedId);
-        if (device) {
-          await store.banDevice(existing.reportedId, {
-            banReason: reason,
-            banExpiresAt: expiresAt,
-          });
-          deps.onBanDevice(existing.reportedId, reason, expiresAt);
-          banned = true;
 
-          await audit({
-            actorId: staff.id,
-            actorRole: staff.role,
-            action: "device.ban",
-            targetType: "AnonymousDevice",
-            targetId: existing.reportedId,
-            meta: {
-              fromReportId: id,
-              reason,
-              expiresAt: expiresAt ? expiresAt.toISOString() : null,
-            },
-          });
+      if (store.resolveReportWithOptionalBan) {
+        const txResult = await store.resolveReportWithOptionalBan({
+          reportId: id,
+          status: parsed.data.status as ReportStatus,
+          reviewedById: staff.id,
+          resolvedAt,
+          banDevice: parsed.data.banDevice,
+          banReason: reason,
+          banExpiresAt: expiresAt,
+        });
+        if (txResult.conflict || !txResult.report) {
+          res.status(409).json({ error: "Report has already been reviewed." });
+          return;
         }
+        updated = txResult.report;
+        banned = txResult.banned;
+      } else {
+        updated = await store.updateReport(id, {
+          status: parsed.data.status as ReportStatus,
+          reviewedById: staff.id,
+          resolvedAt,
+        });
+        if (parsed.data.banDevice) {
+          const device = await store.findDeviceById(existing.reportedId);
+          if (device) {
+            await store.banDevice(existing.reportedId, {
+              banReason: reason,
+              banExpiresAt: expiresAt,
+            });
+            banned = true;
+          }
+        }
+      }
+
+      if (banned) {
+        deps.onBanDevice(existing.reportedId, reason, expiresAt);
+        await audit({
+          actorId: staff.id,
+          actorRole: staff.role,
+          action: "device.ban",
+          targetType: "AnonymousDevice",
+          targetId: existing.reportedId,
+          meta: {
+            fromReportId: id,
+            reason,
+            expiresAt: expiresAt ? expiresAt.toISOString() : null,
+          },
+        });
       }
 
       await audit({
@@ -495,6 +683,11 @@ export function createModRouter(deps: ModRouterDeps) {
       const device = await store.findDeviceById(deviceId);
       if (!device) {
         res.status(404).json({ error: "Device not found" });
+        return;
+      }
+
+      if (device.isBanned === false) {
+        res.status(409).json({ error: "Device is not currently banned." });
         return;
       }
 

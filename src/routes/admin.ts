@@ -25,7 +25,9 @@ const updateStaffSchema = z
 
 const auditQuerySchema = z.object({
   action: z.string().trim().min(1).max(80).optional(),
+  q: z.string().trim().max(120).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
 });
 
 export interface SafeStaffRecord {
@@ -54,6 +56,12 @@ export interface AuditLogView {
   };
 }
 
+export interface PaginatedAuditLogs {
+  logs: AuditLogView[];
+  total: number;
+  hasMore: boolean;
+}
+
 export interface AdminStore {
   listStaff(): Promise<SafeStaffRecord[]>;
   findStaffByEmail(email: string): Promise<{ id: string } | null>;
@@ -69,7 +77,12 @@ export interface AdminStore {
     data: { name?: string; role?: StaffRole; isActive?: boolean }
   ): Promise<SafeStaffRecord>;
   revokeStaffSessions(userId: string): Promise<void>;
-  listAuditLogs(filter: { action?: string; limit: number }): Promise<AuditLogView[]>;
+  listAuditLogs(filter: {
+    action?: string;
+    q?: string;
+    limit: number;
+    offset?: number;
+  }): Promise<PaginatedAuditLogs>;
 }
 
 const SAFE_STAFF_SELECT = {
@@ -136,17 +149,43 @@ export const defaultPrismaAdminStore: AdminStore = {
   async revokeStaffSessions(userId) {
     await prisma.session.deleteMany({ where: { userId } });
   },
-  listAuditLogs({ action, limit }) {
-    return prisma.auditLog.findMany({
-      where: action ? { action } : undefined,
-      orderBy: { createdAt: "desc" },
-      take: limit,
-      include: {
-        actor: {
-          select: { name: true, email: true, role: true },
+  async listAuditLogs({ action, q, limit, offset = 0 }) {
+    const trimmedQ = q?.trim();
+    const where = {
+      ...(action ? { action } : {}),
+      ...(trimmedQ
+        ? {
+            OR: [
+              { action: { contains: trimmedQ, mode: "insensitive" as const } },
+              { targetType: { contains: trimmedQ, mode: "insensitive" as const } },
+              { targetId: { contains: trimmedQ, mode: "insensitive" as const } },
+              { actor: { name: { contains: trimmedQ, mode: "insensitive" as const } } },
+              { actor: { email: { contains: trimmedQ, mode: "insensitive" as const } } },
+            ],
+          }
+        : {}),
+    };
+
+    const [logs, total] = await Promise.all([
+      prisma.auditLog.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        skip: offset,
+        take: limit,
+        include: {
+          actor: {
+            select: { name: true, email: true, role: true },
+          },
         },
-      },
-    });
+      }),
+      prisma.auditLog.count({ where }),
+    ]);
+
+    return {
+      logs,
+      total,
+      hasMore: offset + logs.length < total,
+    };
   },
 };
 
@@ -282,11 +321,13 @@ export function createAdminRouter(deps: AdminRouterDeps) {
         return;
       }
 
-      const logs = await store.listAuditLogs({
+      const result = await store.listAuditLogs({
         action: parsed.data.action,
+        q: parsed.data.q || undefined,
         limit: parsed.data.limit,
+        offset: parsed.data.offset,
       });
-      res.json({ logs });
+      res.json(result);
     } catch (err) {
       next(err);
     }
