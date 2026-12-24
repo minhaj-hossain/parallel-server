@@ -22,6 +22,8 @@ import { hashWithSalt, isBanActive, normalizeIp } from "./security";
 
 const sessionInitSchema = z.object({
   deviceSecret: z.string().min(16).max(128),
+  mode: z.enum(["chat", "friends"]).default("chat"),
+  lastRoomId: z.string().min(1).max(128).optional(),
 });
 
 // Track active tabs/sockets per anonymous deviceId so moderation bans disconnect immediately
@@ -147,17 +149,25 @@ export function invalidateDeviceCache(deviceId: string) {
   }
 }
 
-function getActiveSocketCount(): number {
-  let count = 0;
-  for (const set of activeSocketsByDevice.values()) {
-    count += set.size;
+// Short offline grace window avoids presence flicker and DB thrashing on brief blips
+const OFFLINE_GRACE_MS = 10_000;
+const offlineGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function clearOfflineGraceTimer(deviceId: string) {
+  const existing = offlineGraceTimers.get(deviceId);
+  if (existing) {
+    clearTimeout(existing);
+    offlineGraceTimers.delete(deviceId);
   }
-  return count;
+}
+
+function getActiveDeviceCount(): number {
+  return activeSocketsByDevice.size;
 }
 
 export function getLiveMatchStats() {
   return {
-    onlineCount: getActiveSocketCount(),
+    onlineCount: getActiveDeviceCount(),
     ...matchmaker.getStats(),
   };
 }
@@ -167,6 +177,8 @@ export interface WhisprSocket extends Socket {
     deviceId?: string;
     ipHash?: string;
     initializing?: boolean;
+    mode?: "chat" | "friends";
+    language?: "bn" | "en" | "any";
   };
 }
 
@@ -272,8 +284,8 @@ export function attachSocketServer(httpServer: http.Server): Server {
       callback(null, true);
     },
     maxHttpBufferSize: 16 * 1024, // 16 KB cap prevents oversized payload DoS
-    pingInterval: 15_000,
-    pingTimeout: 10_000,
+    pingInterval: 25_000,
+    pingTimeout: 20_000,
   });
 
   // Defense-in-depth origin check on Socket.IO middleware
@@ -294,7 +306,7 @@ export function attachSocketServer(httpServer: http.Server): Server {
   // Throttle global presence broadcasts (dirty-check on interval) to prevent event storms
   let lastBroadcastCount = -1;
   const flushPresence = () => {
-    const current = getActiveSocketCount();
+    const current = getActiveDeviceCount();
     if (current === lastBroadcastCount) return;
     lastBroadcastCount = current;
     io.emit("presence:count", { onlineCount: current });
@@ -315,7 +327,7 @@ export function attachSocketServer(httpServer: http.Server): Server {
       if (socket.data.deviceId) {
         socket.emit("session:ready", {
           deviceId: socket.data.deviceId,
-          onlineCount: getActiveSocketCount(),
+          onlineCount: getActiveDeviceCount(),
         });
         return;
       }
@@ -351,17 +363,30 @@ export function attachSocketServer(httpServer: http.Server): Server {
         let device = getCachedDevice(secretHash);
 
         if (!device) {
-          const dbDevice = await prisma.anonymousDevice.upsert({
-            where: { secretHash },
-            update: {
-              lastSeenAt: new Date(now),
-              lastIpHash,
-            },
-            create: {
-              secretHash,
-              lastIpHash,
-            },
-          });
+          let dbDevice;
+          try {
+            dbDevice = await prisma.anonymousDevice.upsert({
+              where: { secretHash },
+              update: {
+                lastSeenAt: new Date(now),
+                lastIpHash,
+              },
+              create: {
+                secretHash,
+                lastIpHash,
+              },
+            });
+          } catch (upsertErr: unknown) {
+            // Two concurrent session:init calls for a brand-new secretHash can hit P2002
+            const code =
+              typeof upsertErr === "object" && upsertErr !== null && "code" in upsertErr
+                ? (upsertErr as { code?: unknown }).code
+                : undefined;
+            if (code !== "P2002") throw upsertErr;
+            dbDevice = await prisma.anonymousDevice.findUniqueOrThrow({
+              where: { secretHash },
+            });
+          }
 
           device = {
             id: dbDevice.id,
@@ -453,9 +478,11 @@ export function attachSocketServer(httpServer: http.Server): Server {
         });
 
         socket.data.deviceId = device.id;
+        socket.data.mode = parsed.data.mode;
+        clearOfflineGraceTimer(device.id);
         registerActiveSocket(device.id, socket.id);
 
-        const onlineCount = getActiveSocketCount();
+        const onlineCount = getActiveDeviceCount();
         socket.emit("session:ready", {
           deviceId: device.id,
           onlineCount,
@@ -470,16 +497,19 @@ export function attachSocketServer(httpServer: http.Server): Server {
           );
         }
 
-        // Layer 2: seamlessly restore a room if the user reconnected within the grace window
-        tryResumeChatSession(io, socket, matchmaker);
+        // Only attempt random-chat resume for chat sockets (never steal a room from `/friends`)
+        if (parsed.data.mode !== "friends") {
+          tryResumeChatSession(io, socket, matchmaker, {
+            lastRoomId: parsed.data.lastRoomId,
+          });
+        }
       } catch (err) {
         console.error("[socket-session-error]", err instanceof Error ? err.message : err);
+        // Keep socket open so client can retry session:init with backoff
         socket.emit("safety:warning", {
           code: "SESSION_ERROR",
-          message: "Unable to initialize session. Reconnecting…",
+          message: "Unable to initialize session. Retrying…",
         });
-        // Disconnect so Socket.IO client automatically retries instead of getting stuck
-        socket.disconnect(true);
       } finally {
         socket.data.initializing = false;
       }
@@ -493,17 +523,24 @@ export function attachSocketServer(httpServer: http.Server): Server {
         const deviceId = socket.data.deviceId;
         unregisterActiveSocket(deviceId, socket.id);
         if (getSocketIdsByDevice(deviceId).length === 0) {
-          emitFriendPresenceUpdate(
-            io,
-            deviceId,
-            false,
-            friendRegistry,
-            getSocketIdsByDevice
-          );
-          const isDeviceActive = (id: string) => getSocketIdsByDevice(id).length > 0;
-          blockRegistry.evictDevice(deviceId, isDeviceActive);
-          friendRegistry.evictDevice(deviceId, isDeviceActive);
-          deviceRelationsLoadedAt.delete(deviceId);
+          clearOfflineGraceTimer(deviceId);
+          const timer = setTimeout(() => {
+            offlineGraceTimers.delete(deviceId);
+            if (getSocketIdsByDevice(deviceId).length > 0) return;
+            emitFriendPresenceUpdate(
+              io,
+              deviceId,
+              false,
+              friendRegistry,
+              getSocketIdsByDevice
+            );
+            const isDeviceActive = (id: string) => getSocketIdsByDevice(id).length > 0;
+            blockRegistry.evictDevice(deviceId, isDeviceActive);
+            friendRegistry.evictDevice(deviceId, isDeviceActive);
+            deviceRelationsLoadedAt.delete(deviceId);
+          }, OFFLINE_GRACE_MS);
+          timer.unref();
+          offlineGraceTimers.set(deviceId, timer);
         }
       }
     });

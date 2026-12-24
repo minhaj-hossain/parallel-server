@@ -375,7 +375,16 @@ export function registerFriendHandlers(
     }
 
     try {
-      const friendship = await store.findFriendshipById(parsed.data.friendshipId);
+      let friendship =
+        friendRegistry
+          ?.getFriendshipsForDevice(callerDeviceId)
+          .find((f) => f.id === parsed.data.friendshipId) ?? null;
+      if (!friendship) {
+        friendship = await store.findFriendshipById(parsed.data.friendshipId);
+        if (friendship) {
+          friendRegistry?.add(friendship);
+        }
+      }
       if (
         !friendship ||
         (friendship.deviceAId !== callerDeviceId && friendship.deviceBId !== callerDeviceId)
@@ -480,9 +489,19 @@ export function registerFriendHandlers(
 
     const online: Record<string, boolean> = {};
     try {
+      const cachedById = new Map(
+        (friendRegistry?.getFriendshipsForDevice(callerDeviceId) ?? []).map((f) => [f.id, f])
+      );
+
       await Promise.all(
         parsed.data.friendshipIds.map(async (friendshipId) => {
-          const friendship = await store.findFriendshipById(friendshipId);
+          let friendship = cachedById.get(friendshipId) ?? null;
+          if (!friendship) {
+            friendship = await store.findFriendshipById(friendshipId);
+            if (friendship) {
+              friendRegistry?.add(friendship);
+            }
+          }
           // Only return presence for friendships the caller actually belongs to
           if (
             !friendship ||

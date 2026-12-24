@@ -33,7 +33,12 @@ describe("Socket.IO 1-on-1 chat integration", () => {
       // Assign synthetic deviceId from handshake auth (avoids DB dependency in unit test)
       socket.data.deviceId = String(socket.handshake.auth.deviceId || socket.id);
       registerChatHandlers(io, socket, matchmaker, undefined, { reconnectGraceMs: 250 });
-      tryResumeChatSession(io, socket, matchmaker);
+      tryResumeChatSession(io, socket, matchmaker, {
+        lastRoomId:
+          typeof socket.handshake.auth.lastRoomId === "string"
+            ? socket.handshake.auth.lastRoomId
+            : undefined,
+      });
     });
 
     await new Promise<void>((resolve) => httpServer.listen(0, resolve));
@@ -136,15 +141,19 @@ describe("Socket.IO 1-on-1 chat integration", () => {
       await new Promise((r) => setTimeout(r, 40));
       expect(leaked).toBe(false);
 
-      // 7. Skip ends room for both and re-queues caller
-      const endedAPromise = waitForEvent<{ reason: string }>(clientA, "chat:ended");
+      // 7. Skip ends room for partner and re-queues caller WITHOUT spurious chat:ended to caller
+      let callerGotEnded = false;
+      clientA.once("chat:ended", () => {
+        callerGotEnded = true;
+      });
       const endedBPromise = waitForEvent<{ reason: string }>(clientB, "chat:ended");
       const requeuePromise = waitForEvent(clientA, "queue:waiting");
       clientA.emit("chat:skip", { roomId: matchA.roomId });
-      const [endedA, endedB] = await Promise.all([endedAPromise, endedBPromise]);
+      const endedB = await endedBPromise;
       await requeuePromise;
+      await new Promise((r) => setTimeout(r, 40));
 
-      expect(endedA.reason).toBe("you_left");
+      expect(callerGotEnded).toBe(false);
       expect(endedB.reason).toBe("stranger_left");
     } finally {
       clientA.disconnect();
@@ -172,18 +181,29 @@ describe("Socket.IO 1-on-1 chat integration", () => {
       const reconnecting = await reconnectingPromise;
       expect(reconnecting.roomId).toBe(roomId);
 
-      // 2. A reconnects within grace window -> both resume seamlessly
+      // B sends a message while A is disconnected -> buffered for A on reconnect
+      const echoBPromise = waitForEvent<{ text: string; sender: string }>(clientB, "chat:message");
+      clientB.emit("chat:message", { roomId, tempId: "while-offline", text: "Missed me?" });
+      await echoBPromise;
+
+      // 2. A reconnects within grace window -> both resume seamlessly and A receives buffered message
       clientA2 = createClient(url, { auth: { deviceId: "grace-a" }, transports: ["websocket"] });
       const resumedPromise = waitForEvent<{ roomId: string }>(clientA2, "chat:resumed");
+      const bufferedMsgPromise = waitForEvent<{ text: string; sender: string }>(
+        clientA2,
+        "chat:message"
+      );
       const partnerReconnectedPromise = waitForEvent<{ roomId: string }>(
         clientB,
         "partner:reconnected"
       );
-      const [resumed, partnerReconnected] = await Promise.all([
+      const [resumed, bufferedMsg, partnerReconnected] = await Promise.all([
         resumedPromise,
+        bufferedMsgPromise,
         partnerReconnectedPromise,
       ]);
       expect(resumed.roomId).toBe(roomId);
+      expect(bufferedMsg).toMatchObject({ sender: "stranger", text: "Missed me?" });
       expect(partnerReconnected.roomId).toBe(roomId);
 
       // 3. Messages relay again after resume
@@ -228,14 +248,23 @@ describe("Socket.IO 1-on-1 chat integration", () => {
         partnerDisrupted = true;
       });
 
-      // A reconnects on a new socket BEFORE the old socket disconnects (Wi-Fi -> 4G handoff)
+      // A reconnects on a new socket carrying lastRoomId BEFORE the old socket disconnects (Wi-Fi -> 4G handoff)
+      const replacedPromise = waitForEvent<{ roomId: string; reason: string }>(
+        clientA,
+        "session:replaced"
+      );
       const oldDisconnected = waitForEvent<string>(clientA, "disconnect");
-      clientA2 = createClient(url, { auth: { deviceId: "handoff-a" }, transports: ["websocket"] });
+      clientA2 = createClient(url, {
+        auth: { deviceId: "handoff-a", lastRoomId: roomId },
+        transports: ["websocket"],
+      });
       const resumeResult = await waitForEvent<{ resumed: boolean; roomId?: string }>(
         clientA2,
         "chat:resume_result"
       );
       expect(resumeResult).toEqual({ resumed: true, roomId });
+      const replaced = await replacedPromise;
+      expect(replaced).toEqual({ roomId, reason: "resumed_elsewhere" });
       await oldDisconnected;
 
       // Partner B was never disrupted and still receives messages from A2

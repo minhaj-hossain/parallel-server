@@ -176,13 +176,14 @@ export class Matchmaker {
 
   /**
    * Re-attaches a reconnecting device's new socketId to its room.
-   * If a stale/half-open socketId is still attached (common on mobile Wi-Fi <-> 4G
-   * handoff), hands the slot over and returns `replacedSocketId` so the caller can
-   * disconnect the old socket cleanly.
+   * Only replaces an already-attached socket when `forceReplace` is true
+   * (e.g. a genuine reconnect carrying the roomId for Wi-Fi <-> 4G handoff),
+   * preventing a second tab or `/friends` view from hijacking a live chat.
    */
   resumeRoomForDevice(
     deviceId: string,
-    newSocketId: string
+    newSocketId: string,
+    options: { forceReplace?: boolean } = {}
   ): { room: ActiveRoom; partner: RoomParticipant; replacedSocketId: string | null } | null {
     const room = this.getRoomByDevice(deviceId);
     if (!room) return null;
@@ -191,8 +192,14 @@ export class Matchmaker {
     const self = isA ? room.a : room.b;
     const partner = isA ? room.b : room.a;
 
-    const replacedSocketId =
-      self.socketId !== null && self.socketId !== newSocketId ? self.socketId : null;
+    const hasDifferentLiveSocket =
+      self.socketId !== null && self.socketId !== newSocketId;
+
+    if (hasDifferentLiveSocket && !options.forceReplace) {
+      return null;
+    }
+
+    const replacedSocketId = hasDifferentLiveSocket ? self.socketId : null;
 
     if (replacedSocketId) {
       this.roomBySocket.delete(replacedSocketId);

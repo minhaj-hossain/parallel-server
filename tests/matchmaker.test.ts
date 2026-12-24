@@ -107,14 +107,18 @@ describe("Matchmaker", () => {
     expect(mm.getStats()).toEqual({ queueSize: 0, activeRooms: 0 });
   });
 
-  it("hands off a room from a stale half-open socket to a new socket for the same device", () => {
+  it("does not hijack a live room unless forceReplace is true, then hands off cleanly", () => {
     const mm = new Matchmaker();
 
     mm.enqueue({ socketId: "s1", deviceId: "d1", language: "any" });
     mm.enqueue({ socketId: "s2", deviceId: "d2", language: "any" });
 
-    // d1 reconnects on s1-new before s1 has timed out
-    const resumed = mm.resumeRoomForDevice("d1", "s1-new");
+    // A second tab (without forceReplace) must NOT steal the live room from s1
+    expect(mm.resumeRoomForDevice("d1", "s1-tab2")).toBeNull();
+    expect(mm.getRoomBySocket("s1")).toBeTruthy();
+
+    // Genuine reconnect (forceReplace: true) before s1 timed out hands off cleanly
+    const resumed = mm.resumeRoomForDevice("d1", "s1-new", { forceReplace: true });
     expect(resumed).not.toBeNull();
     expect(resumed?.replacedSocketId).toBe("s1");
     expect(mm.getRoomBySocket("s1")).toBeUndefined();
