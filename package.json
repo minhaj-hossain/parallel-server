@@ -10,9 +10,9 @@
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "db:validate": "sh -c 'set -a; [ -f .env.local ] && . ./.env.local; set +a; prisma validate'",
+    "db:validate": "sh -c 'set -a; [ -f .env ] && . ./.env; set +a; prisma validate'",
     "db:generate": "prisma generate",
-    "db:migrate": "sh -c 'set -a; [ -f .env.local ] && . ./.env.local; set +a; prisma migrate dev'",
+    "db:migrate": "sh -c 'set -a; [ -f .env ] && . ./.env; set +a; prisma migrate dev'",
     "db:seed": "tsx prisma/seed.ts"
   },
   "dependencies": {

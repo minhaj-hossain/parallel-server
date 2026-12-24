@@ -2,7 +2,6 @@ import dotenv from "dotenv";
 import { FilterAction, FilterType, PrismaClient, StaffRole } from "@prisma/client";
 import { hashPassword } from "better-auth/crypto";
 
-dotenv.config({ path: ".env.local" });
 dotenv.config();
 
 const prisma = new PrismaClient();

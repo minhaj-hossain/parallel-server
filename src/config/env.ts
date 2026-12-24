@@ -1,8 +1,7 @@
 import dotenv from "dotenv";
 import { z } from "zod";
 
-// Load .env.local first (written by `neon init`), then fall back to .env
-dotenv.config({ path: ".env.local" });
+// Load environment variables from .env (production hosts inject env vars directly)
 dotenv.config();
 
 const envSchema = z.object({
