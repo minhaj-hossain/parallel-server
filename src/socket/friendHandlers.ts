@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { Prisma } from "@prisma/client";
 import type { Server } from "socket.io";
 import { z } from "zod";
 import { prisma } from "../db";
@@ -7,6 +8,7 @@ import type { TokenBucketLimiter } from "../moderation/rateLimit";
 import { DEFAULT_EDIT_WINDOW_MS } from "./chatHandlers";
 import type { WhisprSocket } from "./index";
 import type { Matchmaker } from "./matchmaker";
+import type { BlockRegistry, SafetyStore, SnapshotMessage } from "./safetyHandlers";
 
 const friendRequestSchema = z.object({
   roomId: z.string().min(1).max(128),
@@ -38,7 +40,17 @@ const friendPresenceSchema = z.object({
   friendshipIds: z.array(z.string().min(1).max(128)).max(50),
 });
 
+const friendIdSchema = z.object({
+  friendshipId: z.string().min(1).max(128),
+});
+
+const friendReportSchema = z.object({
+  friendshipId: z.string().min(1).max(128),
+  reason: z.string().trim().min(1).max(300),
+});
+
 const MAX_TRACKED_FRIEND_MESSAGES = 200;
+const MAX_FRIEND_SNAPSHOT_MESSAGES = 20;
 
 interface TrackedFriendMessageMeta {
   senderDeviceId: string;
@@ -86,6 +98,73 @@ function getFriendMessageMeta(
   return friendMessageMetaByMatchmaker.get(matchmaker)?.get(friendshipId)?.get(messageId);
 }
 
+interface FriendSnapshotEntry {
+  id: string;
+  senderDeviceId: string;
+  text: string;
+  sentAt: string;
+}
+
+// Ephemeral RAM-only ring buffer (max 20 msgs/friendship) for tamper-proof friend reports.
+// Wiped immediately on unfriend/block/report — never stored permanently in PostgreSQL.
+const friendSnapshotByMatchmaker = new WeakMap<
+  Matchmaker,
+  Map<string, FriendSnapshotEntry[]>
+>();
+
+function recordFriendSnapshotMessage(
+  matchmaker: Matchmaker,
+  friendshipId: string,
+  entry: FriendSnapshotEntry
+) {
+  let byFriendship = friendSnapshotByMatchmaker.get(matchmaker);
+  if (!byFriendship) {
+    byFriendship = new Map();
+    friendSnapshotByMatchmaker.set(matchmaker, byFriendship);
+  }
+  let ring = byFriendship.get(friendshipId);
+  if (!ring) {
+    ring = [];
+    byFriendship.set(friendshipId, ring);
+  }
+  if (ring.length >= MAX_FRIEND_SNAPSHOT_MESSAGES) {
+    ring.shift();
+  }
+  ring.push({ ...entry, text: entry.text.slice(0, 1000) });
+}
+
+function recordFriendSnapshotEdit(
+  matchmaker: Matchmaker,
+  friendshipId: string,
+  messageId: string,
+  newText: string
+) {
+  const ring = friendSnapshotByMatchmaker.get(matchmaker)?.get(friendshipId);
+  if (!ring) return;
+  const entry = ring.find((item) => item.id === messageId);
+  if (!entry) return;
+  entry.text = `${entry.text} [edited: ${newText}]`.slice(0, 1000);
+}
+
+function getFriendSnapshotMessages(
+  matchmaker: Matchmaker,
+  friendshipId: string,
+  reporterDeviceId: string
+): SnapshotMessage[] {
+  const ring = friendSnapshotByMatchmaker.get(matchmaker)?.get(friendshipId);
+  if (!ring || ring.length === 0) return [];
+  return ring.map((item) => ({
+    sender: item.senderDeviceId === reporterDeviceId ? "me" : "stranger",
+    text: item.text.slice(0, 1000),
+    sentAt: item.sentAt,
+  }));
+}
+
+function clearFriendEphemeralData(matchmaker: Matchmaker, friendshipId: string) {
+  friendMessageMetaByMatchmaker.get(matchmaker)?.delete(friendshipId);
+  friendSnapshotByMatchmaker.get(matchmaker)?.delete(friendshipId);
+}
+
 export interface FriendshipRecord {
   id: string;
   deviceAId: string;
@@ -95,6 +174,7 @@ export interface FriendshipRecord {
 export interface FriendStore {
   upsertFriendship(deviceAId: string, deviceBId: string): Promise<FriendshipRecord>;
   findFriendshipById(friendshipId: string): Promise<FriendshipRecord | null>;
+  deleteFriendship?(friendshipId: string): Promise<void>;
   listAllFriendships?(): Promise<FriendshipRecord[]>;
   listFriendshipsForDevice?(deviceId: string): Promise<FriendshipRecord[]>;
 }
@@ -135,6 +215,21 @@ export class FriendRegistry {
   areFriends = (deviceA: string, deviceB: string): boolean => {
     return this.pairKeys.has(this.pairKey(deviceA, deviceB));
   };
+
+  remove(friendshipId: string): FriendshipRecord | null {
+    const rec = this.friendshipsById.get(friendshipId);
+    if (!rec) return null;
+    this.friendshipsById.delete(friendshipId);
+    this.pairKeys.delete(this.pairKey(rec.deviceAId, rec.deviceBId));
+    for (const devId of [rec.deviceAId, rec.deviceBId]) {
+      const set = this.byDevice.get(devId);
+      if (set) {
+        set.delete(friendshipId);
+        if (set.size === 0) this.byDevice.delete(devId);
+      }
+    }
+    return rec;
+  }
 
   getFriendshipsForDevice(deviceId: string): FriendshipRecord[] {
     const ids = this.byDevice.get(deviceId);
@@ -272,6 +367,11 @@ export const defaultPrismaFriendStore: FriendStore = {
       },
     });
   },
+  async deleteFriendship(friendshipId: string) {
+    await prisma.friendship.deleteMany({
+      where: { id: friendshipId },
+    });
+  },
 };
 
 // Keep one-sided pending requests strictly in memory, isolated per Matchmaker instance.
@@ -296,6 +396,8 @@ export interface FriendHandlerOptions {
   filterEngine?: FilterEngine;
   messageLimiter?: TokenBucketLimiter;
   friendRegistry?: FriendRegistry;
+  blockRegistry?: BlockRegistry;
+  safetyStore?: Pick<SafetyStore, "upsertBlock" | "createReport">;
   editWindowMs?: number;
 }
 
@@ -320,8 +422,30 @@ export function registerFriendHandlers(
     filterEngine,
     messageLimiter,
     friendRegistry,
+    blockRegistry,
+    safetyStore,
     editWindowMs = DEFAULT_EDIT_WINDOW_MS,
   } = options;
+
+  function emitFriendRemoved(
+    friendshipId: string,
+    callerDeviceId: string,
+    friendDeviceId: string
+  ) {
+    for (const targetSocketId of getSocketIdsByDevice(callerDeviceId)) {
+      io.sockets.sockets.get(targetSocketId)?.emit("friend:removed", {
+        friendshipId,
+        removedBy: "you",
+      });
+    }
+    // Neutral notification to the other side — never reveals whether it was unfriend, block, or report
+    for (const targetSocketId of getSocketIdsByDevice(friendDeviceId)) {
+      io.sockets.sockets.get(targetSocketId)?.emit("friend:removed", {
+        friendshipId,
+        removedBy: "other",
+      });
+    }
+  }
 
   async function resolveFriendship(
     callerDeviceId: string,
@@ -513,6 +637,12 @@ export function registerFriendHandlers(
       const sentAt = new Date(sentAtMs).toISOString();
 
       recordFriendMessageMeta(matchmaker, friendship.id, messageId, callerDeviceId, sentAtMs);
+      recordFriendSnapshotMessage(matchmaker, friendship.id, {
+        id: messageId,
+        senderDeviceId: callerDeviceId,
+        text: outgoingText,
+        sentAt,
+      });
 
       let delivered = false;
       for (const targetSocketId of friendSocketIds) {
@@ -671,6 +801,8 @@ export function registerFriendHandlers(
         ...(wasFiltered ? { filtered: true } : {}),
       };
 
+      recordFriendSnapshotEdit(matchmaker, friendship.id, parsed.data.messageId, outgoingText);
+
       const targetIds = [
         ...getSocketIdsByDevice(callerDeviceId),
         ...getSocketIdsByDevice(friendDeviceId),
@@ -793,6 +925,186 @@ export function registerFriendHandlers(
       socket.emit("friend:presence", { online });
     } catch (err) {
       console.error("[friend-presence-error]", err instanceof Error ? err.message : err);
+    }
+  });
+
+  socket.on("friend:unfriend", async (rawPayload: unknown) => {
+    const parsed = friendIdSchema.safeParse(rawPayload);
+    if (!parsed.success) {
+      socket.emit("safety:warning", {
+        code: "INVALID_REQUEST",
+        message: "Invalid unfriend request.",
+      });
+      return;
+    }
+
+    const callerDeviceId = socket.data.deviceId;
+    if (!callerDeviceId) return;
+
+    try {
+      const friendship = await resolveFriendship(callerDeviceId, parsed.data.friendshipId);
+      if (!friendship) return;
+
+      const friendDeviceId =
+        friendship.deviceAId === callerDeviceId
+          ? friendship.deviceBId
+          : friendship.deviceAId;
+
+      if (store.deleteFriendship) {
+        await store.deleteFriendship(friendship.id);
+      } else {
+        await prisma.friendship.deleteMany({ where: { id: friendship.id } });
+      }
+      friendRegistry?.remove(friendship.id);
+      clearFriendEphemeralData(matchmaker, friendship.id);
+      emitFriendRemoved(friendship.id, callerDeviceId, friendDeviceId);
+    } catch (err) {
+      console.error("[friend-unfriend-error]", err instanceof Error ? err.message : err);
+      socket.emit("safety:warning", {
+        code: "UNFRIEND_ERROR",
+        message: "Unable to unfriend right now. Please try again.",
+      });
+    }
+  });
+
+  socket.on("friend:block", async (rawPayload: unknown) => {
+    const parsed = friendIdSchema.safeParse(rawPayload);
+    if (!parsed.success) {
+      socket.emit("safety:warning", {
+        code: "INVALID_REQUEST",
+        message: "Invalid block request.",
+      });
+      return;
+    }
+
+    const callerDeviceId = socket.data.deviceId;
+    if (!callerDeviceId) return;
+
+    try {
+      const friendship = await resolveFriendship(callerDeviceId, parsed.data.friendshipId);
+      if (!friendship) return;
+
+      const friendDeviceId =
+        friendship.deviceAId === callerDeviceId
+          ? friendship.deviceBId
+          : friendship.deviceAId;
+
+      if (store.deleteFriendship && safetyStore) {
+        await Promise.all([
+          store.deleteFriendship(friendship.id),
+          safetyStore.upsertBlock(callerDeviceId, friendDeviceId),
+        ]);
+      } else {
+        await prisma.$transaction([
+          prisma.friendship.deleteMany({ where: { id: friendship.id } }),
+          prisma.deviceBlock.upsert({
+            where: {
+              blockerId_blockedId: {
+                blockerId: callerDeviceId,
+                blockedId: friendDeviceId,
+              },
+            },
+            update: {},
+            create: { blockerId: callerDeviceId, blockedId: friendDeviceId },
+          }),
+        ]);
+      }
+
+      friendRegistry?.remove(friendship.id);
+      blockRegistry?.addPair(callerDeviceId, friendDeviceId);
+      clearFriendEphemeralData(matchmaker, friendship.id);
+      emitFriendRemoved(friendship.id, callerDeviceId, friendDeviceId);
+      socket.emit("safety:warning", {
+        code: "USER_BLOCKED",
+        message: "User blocked. You will not be matched with them again.",
+      });
+    } catch (err) {
+      console.error("[friend-block-error]", err instanceof Error ? err.message : err);
+      socket.emit("safety:warning", {
+        code: "BLOCK_ERROR",
+        message: "Unable to block user right now. Please try again.",
+      });
+    }
+  });
+
+  socket.on("friend:report", async (rawPayload: unknown) => {
+    const parsed = friendReportSchema.safeParse(rawPayload);
+    if (!parsed.success) {
+      socket.emit("safety:warning", {
+        code: "INVALID_REPORT_REQUEST",
+        message: "Please choose a reason for reporting.",
+      });
+      return;
+    }
+
+    const callerDeviceId = socket.data.deviceId;
+    if (!callerDeviceId) return;
+
+    try {
+      const friendship = await resolveFriendship(callerDeviceId, parsed.data.friendshipId);
+      if (!friendship) return;
+
+      const friendDeviceId =
+        friendship.deviceAId === callerDeviceId
+          ? friendship.deviceBId
+          : friendship.deviceAId;
+
+      const serverSnapshot = getFriendSnapshotMessages(
+        matchmaker,
+        friendship.id,
+        callerDeviceId
+      ).slice(-MAX_FRIEND_SNAPSHOT_MESSAGES);
+
+      if (store.deleteFriendship && safetyStore) {
+        await safetyStore.createReport({
+          reporterId: callerDeviceId,
+          reportedId: friendDeviceId,
+          reason: parsed.data.reason,
+          snapshot: serverSnapshot,
+        });
+        await Promise.all([
+          store.deleteFriendship(friendship.id),
+          safetyStore.upsertBlock(callerDeviceId, friendDeviceId),
+        ]);
+      } else {
+        await prisma.$transaction([
+          prisma.report.create({
+            data: {
+              reporterId: callerDeviceId,
+              reportedId: friendDeviceId,
+              reason: parsed.data.reason,
+              snapshotJson: serverSnapshot as unknown as Prisma.InputJsonValue,
+              status: "OPEN",
+            },
+          }),
+          prisma.friendship.deleteMany({ where: { id: friendship.id } }),
+          prisma.deviceBlock.upsert({
+            where: {
+              blockerId_blockedId: {
+                blockerId: callerDeviceId,
+                blockedId: friendDeviceId,
+              },
+            },
+            update: {},
+            create: { blockerId: callerDeviceId, blockedId: friendDeviceId },
+          }),
+        ]);
+      }
+
+      friendRegistry?.remove(friendship.id);
+      blockRegistry?.addPair(callerDeviceId, friendDeviceId);
+      clearFriendEphemeralData(matchmaker, friendship.id);
+      emitFriendRemoved(friendship.id, callerDeviceId, friendDeviceId);
+      socket.emit("safety:warning", {
+        code: "REPORT_SUBMITTED",
+        message: "Report submitted. Thank you for keeping Whispr safe.",
+      });
+    } catch (err) {
+      console.error("[friend-report-error]", err instanceof Error ? err.message : err);
+      socket.emit("safety:warning", {
+        code: "REPORT_ERROR",
+        message: "Unable to submit report right now. Please try again.",
+      });
     }
   });
 }

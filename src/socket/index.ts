@@ -560,6 +560,7 @@ export function attachSocketServer(httpServer: http.Server): Server {
       filterEngine,
       messageLimiter,
       friendRegistry,
+      blockRegistry,
     });
 
     registerSafetyHandlers(io, socket, matchmaker, {

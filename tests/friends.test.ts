@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FilterEngine } from "../src/moderation/filters";
 import { registerChatHandlers } from "../src/socket/chatHandlers";
 import {
+  FriendRegistry,
   registerFriendHandlers,
   sortDevicePair,
   type FriendshipRecord,
@@ -13,6 +14,11 @@ import {
 } from "../src/socket/friendHandlers";
 import type { WhisprSocket } from "../src/socket/index";
 import { Matchmaker } from "../src/socket/matchmaker";
+import {
+  BlockRegistry,
+  type SafetyStore,
+  type SnapshotMessage,
+} from "../src/socket/safetyHandlers";
 
 function waitForEvent<T>(socket: ClientSocket, event: string, timeoutMs = 3000): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -49,6 +55,13 @@ function createInMemoryFriendStore() {
     async findFriendshipById(friendshipId: string) {
       return rows.get(friendshipId) ?? null;
     },
+    async deleteFriendship(friendshipId: string) {
+      const existing = rows.get(friendshipId);
+      if (existing) {
+        byPair.delete(`${existing.deviceAId}:${existing.deviceBId}`);
+        rows.delete(friendshipId);
+      }
+    },
   };
 
   return { store, rows };
@@ -60,6 +73,15 @@ describe("Mutual anonymous friends (Socket.IO integration)", () => {
   let url: string;
   let matchmaker: Matchmaker;
   let friendDb: ReturnType<typeof createInMemoryFriendStore>;
+  let friendRegistry: FriendRegistry;
+  let blockRegistry: BlockRegistry;
+  const blocks: Array<{ blockerId: string; blockedId: string }> = [];
+  const reports: Array<{
+    reporterId: string;
+    reportedId: string;
+    reason: string;
+    snapshot: SnapshotMessage[];
+  }> = [];
   const socketsByDevice = new Map<string, Set<string>>();
 
   const getSocketIdsByDevice = (deviceId: string) =>
@@ -70,6 +92,19 @@ describe("Mutual anonymous friends (Socket.IO integration)", () => {
     io = new Server(httpServer);
     matchmaker = new Matchmaker();
     friendDb = createInMemoryFriendStore();
+    friendRegistry = new FriendRegistry();
+    blockRegistry = new BlockRegistry();
+    const safetyStore: Pick<SafetyStore, "upsertBlock" | "createReport"> = {
+      async upsertBlock(blockerId, blockedId) {
+        if (!blocks.some((b) => b.blockerId === blockerId && b.blockedId === blockedId)) {
+          blocks.push({ blockerId, blockedId });
+        }
+      },
+      async createReport(input) {
+        reports.push(input);
+        return { id: `rep-${reports.length}` };
+      },
+    };
     const filterEngine = new FilterEngine();
 
     io.on("connection", (rawSocket) => {
@@ -97,6 +132,9 @@ describe("Mutual anonymous friends (Socket.IO integration)", () => {
         store: friendDb.store,
         getSocketIdsByDevice,
         filterEngine,
+        friendRegistry,
+        blockRegistry,
+        safetyStore,
       });
     });
 
@@ -319,6 +357,118 @@ describe("Mutual anonymous friends (Socket.IO integration)", () => {
       });
       expect((await offlineEcho).delivered).toBe(false);
       expect((await offlineWarning).code).toBe("FRIEND_OFFLINE");
+    } finally {
+      clientA.disconnect();
+      clientB.disconnect();
+      clientC.disconnect();
+    }
+  });
+
+  it("supports friend:unfriend, friend:block, and friend:report with server snapshot and neutral friend:removed", async () => {
+    const clientA = createClient(url, { auth: { deviceId: "uf-a" }, transports: ["websocket"] });
+    const clientB = createClient(url, { auth: { deviceId: "uf-b" }, transports: ["websocket"] });
+    const clientC = createClient(url, { auth: { deviceId: "uf-c" }, transports: ["websocket"] });
+
+    try {
+      await Promise.all([
+        waitForEvent(clientA, "connect"),
+        waitForEvent(clientB, "connect"),
+        waitForEvent(clientC, "connect"),
+      ]);
+
+      // --- 1. Unfriend flow ---
+      const fr1 = await friendDb.store.upsertFriendship("uf-a", "uf-b");
+      friendRegistry.add(fr1);
+
+      // Non-member C cannot unfriend A-B
+      let spoofedRemoved = false;
+      clientA.once("friend:removed", () => {
+        spoofedRemoved = true;
+      });
+      clientC.emit("friend:unfriend", { friendshipId: fr1.id });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(spoofedRemoved).toBe(false);
+      expect(friendDb.rows.has(fr1.id)).toBe(true);
+
+      const remA1 = waitForEvent<{ friendshipId: string; removedBy: string }>(
+        clientA,
+        "friend:removed"
+      );
+      const remB1 = waitForEvent<{ friendshipId: string; removedBy: string }>(
+        clientB,
+        "friend:removed"
+      );
+      clientA.emit("friend:unfriend", { friendshipId: fr1.id });
+      expect(await remA1).toEqual({ friendshipId: fr1.id, removedBy: "you" });
+      expect(await remB1).toEqual({ friendshipId: fr1.id, removedBy: "other" });
+      expect(friendDb.rows.has(fr1.id)).toBe(false);
+      expect(friendRegistry.areFriends("uf-a", "uf-b")).toBe(false);
+
+      // After unfriend, messaging is rejected (prevents ghost re-creation)
+      const sendAfterUnfriend = waitForEvent<{ reason: string }>(
+        clientB,
+        "friend:message:failed"
+      );
+      clientB.emit("friend:message", {
+        friendshipId: fr1.id,
+        tempId: "fm-dead",
+        text: "hello?",
+      });
+      expect((await sendAfterUnfriend).reason).toBe("unauthorized");
+
+      // --- 2. Block flow ---
+      const fr2 = await friendDb.store.upsertFriendship("uf-a", "uf-b");
+      friendRegistry.add(fr2);
+      const remA2 = waitForEvent<{ friendshipId: string; removedBy: string }>(
+        clientA,
+        "friend:removed"
+      );
+      const remB2 = waitForEvent<{ friendshipId: string; removedBy: string }>(
+        clientB,
+        "friend:removed"
+      );
+      clientA.emit("friend:block", { friendshipId: fr2.id });
+      expect(await remA2).toEqual({ friendshipId: fr2.id, removedBy: "you" });
+      expect(await remB2).toEqual({ friendshipId: fr2.id, removedBy: "other" });
+      expect(friendDb.rows.has(fr2.id)).toBe(false);
+      expect(blockRegistry.isBlocked("uf-a", "uf-b")).toBe(true);
+      expect(blocks).toContainEqual({ blockerId: "uf-a", blockedId: "uf-b" });
+
+      // --- 3. Report flow (uses server RAM buffer, unfriends + blocks) ---
+      const fr3 = await friendDb.store.upsertFriendship("uf-a", "uf-c");
+      friendRegistry.add(fr3);
+      const msgAck = waitForEvent(clientC, "friend:message");
+      clientC.emit("friend:message", {
+        friendshipId: fr3.id,
+        tempId: "fm-rep-1",
+        text: "bad spam text",
+      });
+      await msgAck;
+
+      const remA3 = waitForEvent<{ friendshipId: string; removedBy: string }>(
+        clientA,
+        "friend:removed"
+      );
+      const remC3 = waitForEvent<{ friendshipId: string; removedBy: string }>(
+        clientC,
+        "friend:removed"
+      );
+      const warnA3 = waitForEvent<{ code: string }>(clientA, "safety:warning");
+      clientA.emit("friend:report", {
+        friendshipId: fr3.id,
+        reason: "Harassment / Abuse",
+      });
+      expect(await remA3).toEqual({ friendshipId: fr3.id, removedBy: "you" });
+      expect(await remC3).toEqual({ friendshipId: fr3.id, removedBy: "other" });
+      expect((await warnA3).code).toBe("REPORT_SUBMITTED");
+      expect(friendDb.rows.has(fr3.id)).toBe(false);
+      expect(blockRegistry.isBlocked("uf-a", "uf-c")).toBe(true);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]?.reporterId).toBe("uf-a");
+      expect(reports[0]?.reportedId).toBe("uf-c");
+      expect(reports[0]?.snapshot).toEqual([
+        expect.objectContaining({ sender: "stranger", text: "bad spam text" }),
+      ]);
     } finally {
       clientA.disconnect();
       clientB.disconnect();
