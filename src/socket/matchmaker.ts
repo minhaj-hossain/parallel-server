@@ -175,12 +175,15 @@ export class Matchmaker {
   }
 
   /**
-   * Re-attaches a reconnecting device's new socketId to its held room.
+   * Re-attaches a reconnecting device's new socketId to its room.
+   * If a stale/half-open socketId is still attached (common on mobile Wi-Fi <-> 4G
+   * handoff), hands the slot over and returns `replacedSocketId` so the caller can
+   * disconnect the old socket cleanly.
    */
   resumeRoomForDevice(
     deviceId: string,
     newSocketId: string
-  ): { room: ActiveRoom; partner: RoomParticipant } | null {
+  ): { room: ActiveRoom; partner: RoomParticipant; replacedSocketId: string | null } | null {
     const room = this.getRoomByDevice(deviceId);
     if (!room) return null;
 
@@ -188,16 +191,18 @@ export class Matchmaker {
     const self = isA ? room.a : room.b;
     const partner = isA ? room.b : room.a;
 
-    // Only resume if the slot was held (disconnected)
-    if (self.socketId !== null && self.socketId !== newSocketId) {
-      return null;
+    const replacedSocketId =
+      self.socketId !== null && self.socketId !== newSocketId ? self.socketId : null;
+
+    if (replacedSocketId) {
+      this.roomBySocket.delete(replacedSocketId);
     }
 
     self.socketId = newSocketId;
     self.disconnectedAt = undefined;
     this.roomBySocket.set(newSocketId, room.roomId);
 
-    return { room, partner };
+    return { room, partner, replacedSocketId };
   }
 
   handleDisconnect(socketId: string): { room: ActiveRoom; partner: RoomParticipant } | null {

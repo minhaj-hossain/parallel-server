@@ -2,6 +2,7 @@ import { Prisma } from "@prisma/client";
 import type { Server } from "socket.io";
 import { z } from "zod";
 import { prisma } from "../db";
+import { clearRoomMessageHistory } from "./chatHandlers";
 import { clearPendingFriendRequests } from "./friendHandlers";
 import type { WhisprSocket } from "./index";
 import type { Matchmaker } from "./matchmaker";
@@ -199,6 +200,7 @@ export function registerSafetyHandlers(
       if (!ended) return;
 
       clearPendingFriendRequests(matchmaker, ended.room.roomId);
+      clearRoomMessageHistory(matchmaker, ended.room.roomId);
 
       const partnerSocket = ended.partner.socketId
         ? io.sockets.sockets.get(ended.partner.socketId)
@@ -256,6 +258,7 @@ export function registerSafetyHandlers(
       if (!ended) return;
 
       clearPendingFriendRequests(matchmaker, ended.room.roomId);
+      clearRoomMessageHistory(matchmaker, ended.room.roomId);
 
       const partnerSocket = ended.partner.socketId
         ? io.sockets.sockets.get(ended.partner.socketId)

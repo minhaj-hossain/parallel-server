@@ -3,6 +3,7 @@ import type { Server } from "socket.io";
 import { z } from "zod";
 import { FilterEngine } from "../moderation/filters";
 import { TokenBucketLimiter } from "../moderation/rateLimit";
+import { clearPendingFriendRequests } from "./friendHandlers";
 import type { WhisprSocket } from "./index";
 import type { IsBlockedFn, LanguagePreference, Matchmaker } from "./matchmaker";
 
@@ -27,13 +28,70 @@ const typingSchema = z.object({
   isTyping: z.boolean(),
 });
 
-const DEFAULT_RECONNECT_GRACE_MS = 15_000;
+const editMessageSchema = z.object({
+  roomId: z.string().min(1).max(128),
+  messageId: z.string().min(1).max(128),
+  text: z.string().trim().min(1).max(1000),
+});
+
+const DEFAULT_RECONNECT_GRACE_MS = 25_000;
+export const DEFAULT_EDIT_WINDOW_MS = 5 * 60_000;
+const MAX_TRACKED_MESSAGES_PER_ROOM = 200;
+
+interface TrackedMessageMeta {
+  senderDeviceId: string;
+  sentAt: number;
+}
 
 // Keep grace timers scoped per Matchmaker instance so tests stay isolated
 const reconnectTimersByMatchmaker = new WeakMap<
   Matchmaker,
   Map<string, ReturnType<typeof setTimeout>>
 >();
+
+// Ephemeral per-room message ownership map (only senderDeviceId + timestamp, never text)
+const messageMetaByMatchmaker = new WeakMap<
+  Matchmaker,
+  Map<string, Map<string, TrackedMessageMeta>>
+>();
+
+function recordMessageMeta(
+  matchmaker: Matchmaker,
+  roomId: string,
+  messageId: string,
+  senderDeviceId: string,
+  sentAt: number
+) {
+  let rooms = messageMetaByMatchmaker.get(matchmaker);
+  if (!rooms) {
+    rooms = new Map();
+    messageMetaByMatchmaker.set(matchmaker, rooms);
+  }
+  let messages = rooms.get(roomId);
+  if (!messages) {
+    messages = new Map();
+    rooms.set(roomId, messages);
+  }
+  if (!messages.has(messageId) && messages.size >= MAX_TRACKED_MESSAGES_PER_ROOM) {
+    const oldestId = messages.keys().next().value;
+    if (oldestId !== undefined) {
+      messages.delete(oldestId);
+    }
+  }
+  messages.set(messageId, { senderDeviceId, sentAt });
+}
+
+function getMessageMeta(
+  matchmaker: Matchmaker,
+  roomId: string,
+  messageId: string
+): TrackedMessageMeta | undefined {
+  return messageMetaByMatchmaker.get(matchmaker)?.get(roomId)?.get(messageId);
+}
+
+export function clearRoomMessageHistory(matchmaker: Matchmaker, roomId: string) {
+  messageMetaByMatchmaker.get(matchmaker)?.delete(roomId);
+}
 
 function getTimerMap(matchmaker: Matchmaker) {
   let map = reconnectTimersByMatchmaker.get(matchmaker);
@@ -55,6 +113,7 @@ function clearReconnectTimer(matchmaker: Matchmaker, deviceId: string) {
 
 export interface ChatHandlerOptions {
   reconnectGraceMs?: number;
+  editWindowMs?: number;
   filterEngine?: FilterEngine;
   messageLimiter?: TokenBucketLimiter;
 }
@@ -72,15 +131,31 @@ export function tryResumeChatSession(
   if (!deviceId) return false;
 
   const resumed = matchmaker.resumeRoomForDevice(deviceId, socket.id);
-  if (!resumed) return false;
+  if (!resumed) {
+    socket.emit("chat:resume_result", { resumed: false });
+    return false;
+  }
 
   clearReconnectTimer(matchmaker, deviceId);
+
+  if (resumed.replacedSocketId) {
+    const staleSocket = io.sockets.sockets.get(resumed.replacedSocketId);
+    if (staleSocket) {
+      staleSocket.leave(resumed.room.roomId);
+      staleSocket.disconnect(true);
+    }
+  }
+
   socket.join(resumed.room.roomId);
 
   socket.emit("chat:resumed", {
     roomId: resumed.room.roomId,
     partnerAlias: "Stranger",
     isFriend: false,
+  });
+  socket.emit("chat:resume_result", {
+    resumed: true,
+    roomId: resumed.room.roomId,
   });
 
   if (resumed.partner.socketId) {
@@ -158,6 +233,8 @@ function endActiveRoom(
 
   clearReconnectTimer(matchmaker, ended.room.a.deviceId);
   clearReconnectTimer(matchmaker, ended.room.b.deviceId);
+  clearPendingFriendRequests(matchmaker, ended.room.roomId);
+  clearRoomMessageHistory(matchmaker, ended.room.roomId);
 
   const partnerSocket = ended.partner.socketId
     ? io.sockets.sockets.get(ended.partner.socketId)
@@ -182,6 +259,7 @@ export function registerChatHandlers(
   options: ChatHandlerOptions = {}
 ) {
   const reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
+  const editWindowMs = options.editWindowMs ?? DEFAULT_EDIT_WINDOW_MS;
   const filterEngine = options.filterEngine;
   const messageLimiter = options.messageLimiter;
 
@@ -267,7 +345,12 @@ export function registerChatHandlers(
     }
 
     const messageId = randomUUID();
-    const sentAt = new Date().toISOString();
+    const sentAtMs = Date.now();
+    const sentAt = new Date(sentAtMs).toISOString();
+
+    if (socket.data.deviceId) {
+      recordMessageMeta(matchmaker, parsed.data.roomId, messageId, socket.data.deviceId, sentAtMs);
+    }
 
     socket.emit("chat:message", {
       roomId: parsed.data.roomId,
@@ -288,6 +371,98 @@ export function registerChatHandlers(
       sentAt,
       ...(wasFiltered ? { filtered: true } : {}),
     });
+  });
+
+  socket.on("chat:message:edit", (rawPayload: unknown) => {
+    const parsed = editMessageSchema.safeParse(rawPayload);
+    if (!parsed.success) {
+      socket.emit("safety:warning", {
+        code: "INVALID_MESSAGE",
+        message: "Edited message must be between 1 and 1000 characters.",
+      });
+      return;
+    }
+
+    const callerDeviceId = socket.data.deviceId;
+    const active = matchmaker.getRoomBySocket(socket.id);
+    if (!callerDeviceId || !active || active.roomId !== parsed.data.roomId) {
+      socket.emit("chat:message:edit_failed", {
+        roomId: parsed.data.roomId,
+        messageId: parsed.data.messageId,
+        reason: "room_ended",
+      });
+      return;
+    }
+
+    const meta = getMessageMeta(matchmaker, parsed.data.roomId, parsed.data.messageId);
+    if (!meta || meta.senderDeviceId !== callerDeviceId) {
+      socket.emit("chat:message:edit_failed", {
+        roomId: parsed.data.roomId,
+        messageId: parsed.data.messageId,
+        reason: "not_allowed",
+      });
+      return;
+    }
+
+    if (Date.now() - meta.sentAt > editWindowMs) {
+      socket.emit("safety:warning", {
+        code: "EDIT_EXPIRED",
+        message: "This message can no longer be edited.",
+      });
+      socket.emit("chat:message:edit_failed", {
+        roomId: parsed.data.roomId,
+        messageId: parsed.data.messageId,
+        reason: "window_expired",
+      });
+      return;
+    }
+
+    if (messageLimiter) {
+      const decision = messageLimiter.consume(socket.id);
+      if (!decision.allowed) {
+        socket.emit("safety:warning", {
+          code: "RATE_LIMITED",
+          message: "You're editing messages too fast. Please slow down.",
+        });
+        socket.emit("chat:message:edit_failed", {
+          roomId: parsed.data.roomId,
+          messageId: parsed.data.messageId,
+          reason: "rate_limited",
+        });
+        return;
+      }
+    }
+
+    let outgoingText = parsed.data.text;
+    let wasFiltered = false;
+    if (filterEngine) {
+      const check = filterEngine.evaluate(outgoingText);
+      if (check.blocked) {
+        socket.emit("safety:warning", {
+          code: "MESSAGE_BLOCKED",
+          message: "Your edit was blocked by our safety filter.",
+        });
+        socket.emit("chat:message:edit_failed", {
+          roomId: parsed.data.roomId,
+          messageId: parsed.data.messageId,
+          reason: "blocked",
+        });
+        return;
+      }
+      outgoingText = check.text;
+      wasFiltered = check.filtered;
+    }
+
+    const editedAt = new Date().toISOString();
+    const payload = {
+      roomId: parsed.data.roomId,
+      messageId: parsed.data.messageId,
+      text: outgoingText,
+      editedAt,
+      ...(wasFiltered ? { filtered: true } : {}),
+    };
+
+    io.to(parsed.data.roomId).emit("chat:message:edited", payload);
   });
 
   socket.on("chat:typing", (rawPayload: unknown) => {
@@ -351,6 +526,8 @@ export function registerChatHandlers(
     if (held.bothDisconnected) {
       clearReconnectTimer(matchmaker, held.room.a.deviceId);
       clearReconnectTimer(matchmaker, held.room.b.deviceId);
+      clearPendingFriendRequests(matchmaker, held.room.roomId);
+      clearRoomMessageHistory(matchmaker, held.room.roomId);
       return;
     }
 
@@ -360,6 +537,8 @@ export function registerChatHandlers(
 
     if (reconnectGraceMs <= 0) {
       matchmaker.endRoomById(held.room.roomId);
+      clearPendingFriendRequests(matchmaker, held.room.roomId);
+      clearRoomMessageHistory(matchmaker, held.room.roomId);
       partnerSocket?.leave(held.room.roomId);
       partnerSocket?.emit("chat:ended", {
         roomId: held.room.roomId,
@@ -380,6 +559,8 @@ export function registerChatHandlers(
       getTimerMap(matchmaker).delete(disconnectedDeviceId);
       const endedRoom = matchmaker.endRoomById(held.room.roomId);
       if (!endedRoom) return;
+      clearPendingFriendRequests(matchmaker, endedRoom.roomId);
+      clearRoomMessageHistory(matchmaker, endedRoom.roomId);
 
       const remainingPartner = endedRoom.a.socketId ?? endedRoom.b.socketId;
       if (remainingPartner) {

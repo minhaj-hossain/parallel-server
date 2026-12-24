@@ -205,4 +205,103 @@ describe("Socket.IO 1-on-1 chat integration", () => {
       clientB.disconnect();
     }
   });
+
+  it("hands off a live half-open socket without ending the partner's room and emits chat:resume_result", async () => {
+    const clientA = createClient(url, { auth: { deviceId: "handoff-a" }, transports: ["websocket"] });
+    const clientB = createClient(url, { auth: { deviceId: "handoff-b" }, transports: ["websocket"] });
+    let clientA2: ClientSocket | null = null;
+
+    try {
+      await Promise.all([waitForEvent(clientA, "connect"), waitForEvent(clientB, "connect")]);
+
+      const matchA = waitForEvent<{ roomId: string }>(clientA, "chat:matched");
+      const matchB = waitForEvent<{ roomId: string }>(clientB, "chat:matched");
+      clientA.emit("queue:join", { language: "any" });
+      clientB.emit("queue:join", { language: "any" });
+      const [{ roomId }] = await Promise.all([matchA, matchB]);
+
+      let partnerDisrupted = false;
+      clientB.on("partner:reconnecting", () => {
+        partnerDisrupted = true;
+      });
+      clientB.on("chat:ended", () => {
+        partnerDisrupted = true;
+      });
+
+      // A reconnects on a new socket BEFORE the old socket disconnects (Wi-Fi -> 4G handoff)
+      const oldDisconnected = waitForEvent<string>(clientA, "disconnect");
+      clientA2 = createClient(url, { auth: { deviceId: "handoff-a" }, transports: ["websocket"] });
+      const resumeResult = await waitForEvent<{ resumed: boolean; roomId?: string }>(
+        clientA2,
+        "chat:resume_result"
+      );
+      expect(resumeResult).toEqual({ resumed: true, roomId });
+      await oldDisconnected;
+
+      // Partner B was never disrupted and still receives messages from A2
+      const msgBPromise = waitForEvent<{ text: string; sender: string }>(clientB, "chat:message");
+      clientA2.emit("chat:message", { roomId, tempId: "handoff-msg", text: "Still here!" });
+      const msgB = await msgBPromise;
+      expect(msgB).toMatchObject({ sender: "stranger", text: "Still here!" });
+      expect(partnerDisrupted).toBe(false);
+    } finally {
+      clientA.disconnect();
+      clientA2?.disconnect();
+      clientB.disconnect();
+    }
+  });
+
+  it("allows editing own messages, rejects spoofing edits to partner messages, and validates payloads", async () => {
+    const clientA = createClient(url, { auth: { deviceId: "edit-a" }, transports: ["websocket"] });
+    const clientB = createClient(url, { auth: { deviceId: "edit-b" }, transports: ["websocket"] });
+
+    try {
+      await Promise.all([waitForEvent(clientA, "connect"), waitForEvent(clientB, "connect")]);
+
+      const matchA = waitForEvent<{ roomId: string }>(clientA, "chat:matched");
+      const matchB = waitForEvent<{ roomId: string }>(clientB, "chat:matched");
+      clientA.emit("queue:join", { language: "any" });
+      clientB.emit("queue:join", { language: "any" });
+      const [{ roomId }] = await Promise.all([matchA, matchB]);
+
+      // Send original message from A
+      const sentAPromise = waitForEvent<{ id: string; text: string }>(clientA, "chat:message");
+      clientA.emit("chat:message", { roomId, tempId: "edit-tmp-1", text: "Helo!" });
+      const sentA = await sentAPromise;
+
+      // 1. A edits own message -> both receive chat:message:edited
+      const editedAPromise = waitForEvent<{ roomId: string; messageId: string; text: string; editedAt: string }>(
+        clientA,
+        "chat:message:edited"
+      );
+      const editedBPromise = waitForEvent<{ roomId: string; messageId: string; text: string; editedAt: string }>(
+        clientB,
+        "chat:message:edited"
+      );
+      clientA.emit("chat:message:edit", { roomId, messageId: sentA.id, text: "Hello!" });
+      const [editedA, editedB] = await Promise.all([editedAPromise, editedBPromise]);
+      expect(editedA.messageId).toBe(sentA.id);
+      expect(editedA.text).toBe("Hello!");
+      expect(editedA.editedAt).toBeTruthy();
+      expect(editedB).toEqual(editedA);
+
+      // 2. B tries to spoof editing A's message -> rejected with not_allowed
+      const failPromise = waitForEvent<{ reason: string; messageId: string }>(
+        clientB,
+        "chat:message:edit_failed"
+      );
+      clientB.emit("chat:message:edit", { roomId, messageId: sentA.id, text: "Hacked" });
+      const fail = await failPromise;
+      expect(fail).toEqual({ roomId, messageId: sentA.id, reason: "not_allowed" });
+
+      // 3. Empty edit text -> safety:warning INVALID_MESSAGE
+      const warnPromise = waitForEvent<{ code: string }>(clientA, "safety:warning");
+      clientA.emit("chat:message:edit", { roomId, messageId: sentA.id, text: "   " });
+      const warn = await warnPromise;
+      expect(warn.code).toBe("INVALID_MESSAGE");
+    } finally {
+      clientA.disconnect();
+      clientB.disconnect();
+    }
+  });
 });

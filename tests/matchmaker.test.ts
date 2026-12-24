@@ -106,4 +106,23 @@ describe("Matchmaker", () => {
     expect(mm.getRoomBySocket("s2")).toBeUndefined();
     expect(mm.getStats()).toEqual({ queueSize: 0, activeRooms: 0 });
   });
+
+  it("hands off a room from a stale half-open socket to a new socket for the same device", () => {
+    const mm = new Matchmaker();
+
+    mm.enqueue({ socketId: "s1", deviceId: "d1", language: "any" });
+    mm.enqueue({ socketId: "s2", deviceId: "d2", language: "any" });
+
+    // d1 reconnects on s1-new before s1 has timed out
+    const resumed = mm.resumeRoomForDevice("d1", "s1-new");
+    expect(resumed).not.toBeNull();
+    expect(resumed?.replacedSocketId).toBe("s1");
+    expect(mm.getRoomBySocket("s1")).toBeUndefined();
+    expect(mm.getRoomBySocket("s1-new")?.roomId).toBe(resumed?.room.roomId);
+
+    // Delayed disconnect of the old socket must NOT affect the room
+    expect(mm.holdRoomForReconnect("s1")).toBeNull();
+    expect(mm.getRoomBySocket("s1-new")?.roomId).toBe(resumed?.room.roomId);
+    expect(mm.getRoomBySocket("s2")?.roomId).toBe(resumed?.room.roomId);
+  });
 });

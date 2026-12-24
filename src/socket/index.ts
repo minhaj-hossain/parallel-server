@@ -112,6 +112,7 @@ interface CachedDeviceRecord {
 
 const deviceCacheBySecretHash = new Map<string, CachedDeviceRecord>();
 const secretHashByDeviceId = new Map<string, string>();
+const deviceRelationsLoadedAt = new Map<string, number>();
 
 function getCachedDevice(secretHash: string): CachedDeviceRecord | null {
   const entry = deviceCacheBySecretHash.get(secretHash);
@@ -138,6 +139,7 @@ function setCachedDevice(secretHash: string, record: CachedDeviceRecord) {
 }
 
 export function invalidateDeviceCache(deviceId: string) {
+  deviceRelationsLoadedAt.delete(deviceId);
   const secretHash = secretHashByDeviceId.get(deviceId);
   if (secretHash) {
     deviceCacheBySecretHash.delete(secretHash);
@@ -164,6 +166,7 @@ export interface WhisprSocket extends Socket {
   data: {
     deviceId?: string;
     ipHash?: string;
+    initializing?: boolean;
   };
 }
 
@@ -269,8 +272,8 @@ export function attachSocketServer(httpServer: http.Server): Server {
       callback(null, true);
     },
     maxHttpBufferSize: 16 * 1024, // 16 KB cap prevents oversized payload DoS
-    pingInterval: 25_000,
-    pingTimeout: 20_000,
+    pingInterval: 15_000,
+    pingTimeout: 10_000,
   });
 
   // Defense-in-depth origin check on Socket.IO middleware
@@ -308,12 +311,15 @@ export function attachSocketServer(httpServer: http.Server): Server {
 
   io.on("connection", (socket: WhisprSocket) => {
     socket.on("session:init", async (rawPayload: unknown) => {
-      // Prevent repeated session:init calls on an already-initialized socket (DB spam DoS)
+      // Prevent repeated or concurrent session:init calls on the same socket (DB spam DoS)
       if (socket.data.deviceId) {
         socket.emit("session:ready", {
           deviceId: socket.data.deviceId,
           onlineCount: getActiveSocketCount(),
         });
+        return;
+      }
+      if (socket.data.initializing || socket.disconnected || !socket.connected) {
         return;
       }
 
@@ -326,6 +332,7 @@ export function attachSocketServer(httpServer: http.Server): Server {
         return;
       }
 
+      socket.data.initializing = true;
       try {
         const salt = getHashSalt();
         const secretHash = hashWithSalt(parsed.data.deviceSecret, salt);
@@ -377,6 +384,11 @@ export function attachSocketServer(httpServer: http.Server): Server {
             });
         }
 
+        // Abort before mutating in-memory registries if socket dropped while awaiting DB
+        if (socket.disconnected || !socket.connected) {
+          return;
+        }
+
         if (isBanActive(device)) {
           socket.emit("error:banned", {
             reason: device.banReason || "Your device is temporarily banned.",
@@ -395,6 +407,34 @@ export function attachSocketServer(httpServer: http.Server): Server {
             where: { id: device.id },
             data: { isBanned: false, banReason: null, banExpiresAt: null },
           });
+          if (socket.disconnected || !socket.connected) {
+            return;
+          }
+        }
+
+        // Load blocks & friendships before acquiring active socket/IP slots so a
+        // mid-init disconnect can never leak a slot or hijack a room.
+        const wasOffline = getSocketIdsByDevice(device.id).length === 0;
+        const lastLoadedAt = deviceRelationsLoadedAt.get(device.id) ?? 0;
+        const relationsStale = Date.now() - lastLoadedAt > DEVICE_CACHE_TTL_MS;
+
+        if (wasOffline || relationsStale) {
+          // Lazy-load only this device's blocks & friendships so RAM scales with online users
+          await Promise.allSettled([
+            blockRegistry.loadForDevice(device.id, defaultPrismaSafetyStore),
+            friendRegistry.loadForDevice(device.id, defaultPrismaFriendStore),
+          ]);
+          if (deviceRelationsLoadedAt.size >= DEVICE_CACHE_MAX_ENTRIES && !deviceRelationsLoadedAt.has(device.id)) {
+            const oldestKey = deviceRelationsLoadedAt.keys().next().value;
+            if (oldestKey !== undefined) {
+              deviceRelationsLoadedAt.delete(oldestKey);
+            }
+          }
+          deviceRelationsLoadedAt.set(device.id, Date.now());
+        }
+
+        if (socket.disconnected || !socket.connected) {
+          return;
         }
 
         if (!ipConnectionLimiter.tryAcquire(lastIpHash)) {
@@ -413,16 +453,7 @@ export function attachSocketServer(httpServer: http.Server): Server {
         });
 
         socket.data.deviceId = device.id;
-        const wasOffline = getSocketIdsByDevice(device.id).length === 0;
         registerActiveSocket(device.id, socket.id);
-
-        if (wasOffline) {
-          // Lazy-load only this device's blocks & friendships so RAM scales with online users
-          await Promise.allSettled([
-            blockRegistry.loadForDevice(device.id, defaultPrismaSafetyStore),
-            friendRegistry.loadForDevice(device.id, defaultPrismaFriendStore),
-          ]);
-        }
 
         const onlineCount = getActiveSocketCount();
         socket.emit("session:ready", {
@@ -445,8 +476,12 @@ export function attachSocketServer(httpServer: http.Server): Server {
         console.error("[socket-session-error]", err instanceof Error ? err.message : err);
         socket.emit("safety:warning", {
           code: "SESSION_ERROR",
-          message: "Unable to initialize session. Please reconnect.",
+          message: "Unable to initialize session. Reconnecting…",
         });
+        // Disconnect so Socket.IO client automatically retries instead of getting stuck
+        socket.disconnect(true);
+      } finally {
+        socket.data.initializing = false;
       }
     });
 
@@ -468,6 +503,7 @@ export function attachSocketServer(httpServer: http.Server): Server {
           const isDeviceActive = (id: string) => getSocketIdsByDevice(id).length > 0;
           blockRegistry.evictDevice(deviceId, isDeviceActive);
           friendRegistry.evictDevice(deviceId, isDeviceActive);
+          deviceRelationsLoadedAt.delete(deviceId);
         }
       }
     });
