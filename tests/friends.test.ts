@@ -159,11 +159,14 @@ describe("Mutual anonymous friends (Socket.IO integration)", () => {
       expect(saved.deviceBId).toBe("dev-z");
 
       // 4. Friend message relays and filters BD phone numbers
-      const echoA = waitForEvent<{ sender: string; text: string; delivered: boolean; filtered?: boolean }>(
-        clientA,
-        "friend:message"
-      );
-      const recvB = waitForEvent<{ sender: string; text: string; filtered?: boolean }>(
+      const echoA = waitForEvent<{
+        id: string;
+        sender: string;
+        text: string;
+        delivered: boolean;
+        filtered?: boolean;
+      }>(clientA, "friend:message");
+      const recvB = waitForEvent<{ id: string; sender: string; text: string; filtered?: boolean }>(
         clientB,
         "friend:message"
       );
@@ -184,6 +187,80 @@ describe("Mutual anonymous friends (Socket.IO integration)", () => {
         text: "call me [number removed]",
         filtered: true,
       });
+
+      // 4.1 Typing indicator relays A -> B
+      const typingPromise = waitForEvent<{ friendshipId: string; isTyping: boolean }>(
+        clientB,
+        "friend:typing"
+      );
+      clientA.emit("friend:typing", {
+        friendshipId: statusA.friendshipId,
+        isTyping: true,
+      });
+      expect(await typingPromise).toEqual({
+        friendshipId: statusA.friendshipId,
+        isTyping: true,
+      });
+
+      // 4.2 Editing own friend message relays to both; spoofing partner edit is rejected
+      const editedAPromise = waitForEvent<{
+        friendshipId: string;
+        messageId: string;
+        text: string;
+        editedAt: string;
+      }>(clientA, "friend:message:edited");
+      const editedBPromise = waitForEvent<{
+        friendshipId: string;
+        messageId: string;
+        text: string;
+        editedAt: string;
+      }>(clientB, "friend:message:edited");
+      clientA.emit("friend:message:edit", {
+        friendshipId: statusA.friendshipId,
+        messageId: msgA.id,
+        text: "fixed message!",
+      });
+      const [editedA, editedB] = await Promise.all([editedAPromise, editedBPromise]);
+      expect(editedA.messageId).toBe(msgA.id);
+      expect(editedA.text).toBe("fixed message!");
+      expect(editedB).toEqual(editedA);
+
+      const editFailPromise = waitForEvent<{ reason: string }>(
+        clientB,
+        "friend:message:edit_failed"
+      );
+      clientB.emit("friend:message:edit", {
+        friendshipId: statusA.friendshipId,
+        messageId: msgA.id,
+        text: "hacked",
+      });
+      expect((await editFailPromise).reason).toBe("not_allowed");
+
+      // 4.3 Read receipt relays B -> A; self-forged seen receipt is ignored
+      let forgedSeen = false;
+      clientB.once("friend:seen", () => {
+        forgedSeen = true;
+      });
+      clientA.emit("friend:seen", {
+        friendshipId: statusA.friendshipId,
+        messageId: msgA.id,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(forgedSeen).toBe(false);
+
+      const seenPromise = waitForEvent<{
+        friendshipId: string;
+        messageId: string;
+        seenAt: string;
+      }>(clientA, "friend:seen");
+      clientB.emit("friend:seen", {
+        friendshipId: statusA.friendshipId,
+        messageId: msgA.id,
+      });
+      const seen = await seenPromise;
+      expect(seen.friendshipId).toBe(statusA.friendshipId);
+      expect(seen.messageId).toBe(msgA.id);
+      expect(seen.seenAt).toBeTruthy();
 
       // 5. Unauthorized third device cannot send into A-B friendship
       let leaked = false;

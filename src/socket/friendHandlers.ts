@@ -4,6 +4,7 @@ import { z } from "zod";
 import { prisma } from "../db";
 import type { FilterEngine } from "../moderation/filters";
 import type { TokenBucketLimiter } from "../moderation/rateLimit";
+import { DEFAULT_EDIT_WINDOW_MS } from "./chatHandlers";
 import type { WhisprSocket } from "./index";
 import type { Matchmaker } from "./matchmaker";
 
@@ -17,9 +18,73 @@ const friendMessageSchema = z.object({
   text: z.string().trim().min(1).max(1000),
 });
 
+const friendEditMessageSchema = z.object({
+  friendshipId: z.string().min(1).max(128),
+  messageId: z.string().min(1).max(128),
+  text: z.string().trim().min(1).max(1000),
+});
+
+const friendSeenSchema = z.object({
+  friendshipId: z.string().min(1).max(128),
+  messageId: z.string().min(1).max(128),
+});
+
+const friendTypingSchema = z.object({
+  friendshipId: z.string().min(1).max(128),
+  isTyping: z.boolean(),
+});
+
 const friendPresenceSchema = z.object({
   friendshipIds: z.array(z.string().min(1).max(128)).max(50),
 });
+
+const MAX_TRACKED_FRIEND_MESSAGES = 200;
+
+interface TrackedFriendMessageMeta {
+  senderDeviceId: string;
+  sentAt: number;
+}
+
+// Ephemeral per-friendship message ownership map (only senderDeviceId + timestamp, never text).
+// Scoped per Matchmaker instance so tests stay isolated.
+const friendMessageMetaByMatchmaker = new WeakMap<
+  Matchmaker,
+  Map<string, Map<string, TrackedFriendMessageMeta>>
+>();
+
+function recordFriendMessageMeta(
+  matchmaker: Matchmaker,
+  friendshipId: string,
+  messageId: string,
+  senderDeviceId: string,
+  sentAt: number
+) {
+  let byFriendship = friendMessageMetaByMatchmaker.get(matchmaker);
+  if (!byFriendship) {
+    byFriendship = new Map();
+    friendMessageMetaByMatchmaker.set(matchmaker, byFriendship);
+  }
+  let messages = byFriendship.get(friendshipId);
+  if (!messages) {
+    messages = new Map();
+    byFriendship.set(friendshipId, messages);
+  }
+  if (!messages.has(messageId) && messages.size >= MAX_TRACKED_FRIEND_MESSAGES) {
+    const oldestId = messages.keys().next().value;
+    if (oldestId !== undefined) {
+      messages.delete(oldestId);
+    }
+  }
+  messages.set(messageId, { senderDeviceId, sentAt });
+}
+
+function getFriendMessageMeta(
+  matchmaker: Matchmaker,
+  friendshipId: string,
+  messageId: string
+): TrackedFriendMessageMeta | undefined {
+  return friendMessageMetaByMatchmaker.get(matchmaker)?.get(friendshipId)?.get(messageId);
+}
 
 export interface FriendshipRecord {
   id: string;
@@ -231,11 +296,13 @@ export interface FriendHandlerOptions {
   filterEngine?: FilterEngine;
   messageLimiter?: TokenBucketLimiter;
   friendRegistry?: FriendRegistry;
+  editWindowMs?: number;
 }
 
 /**
  * Registers mutual anonymous friend handshake (`friend:request`) and
- * real-time friend messaging (`friend:message`).
+ * real-time friend messaging (`friend:message`), editing (`friend:message:edit`),
+ * read receipts (`friend:seen`), and typing indicators (`friend:typing`).
  *
  * - One-sided requests NEVER touch PostgreSQL.
  * - Both sides accepting upserts exactly one sorted `Friendship` row.
@@ -247,7 +314,37 @@ export function registerFriendHandlers(
   matchmaker: Matchmaker,
   options: FriendHandlerOptions
 ) {
-  const { store, getSocketIdsByDevice, filterEngine, messageLimiter, friendRegistry } = options;
+  const {
+    store,
+    getSocketIdsByDevice,
+    filterEngine,
+    messageLimiter,
+    friendRegistry,
+    editWindowMs = DEFAULT_EDIT_WINDOW_MS,
+  } = options;
+
+  async function resolveFriendship(
+    callerDeviceId: string,
+    friendshipId: string
+  ): Promise<FriendshipRecord | null> {
+    let friendship =
+      friendRegistry
+        ?.getFriendshipsForDevice(callerDeviceId)
+        .find((f) => f.id === friendshipId) ?? null;
+    if (!friendship) {
+      friendship = await store.findFriendshipById(friendshipId);
+      if (friendship) {
+        friendRegistry?.add(friendship);
+      }
+    }
+    if (
+      !friendship ||
+      (friendship.deviceAId !== callerDeviceId && friendship.deviceBId !== callerDeviceId)
+    ) {
+      return null;
+    }
+    return friendship;
+  }
 
   socket.on("friend:request", async (rawPayload: unknown) => {
     const parsed = friendRequestSchema.safeParse(rawPayload);
@@ -375,20 +472,8 @@ export function registerFriendHandlers(
     }
 
     try {
-      let friendship =
-        friendRegistry
-          ?.getFriendshipsForDevice(callerDeviceId)
-          .find((f) => f.id === parsed.data.friendshipId) ?? null;
+      const friendship = await resolveFriendship(callerDeviceId, parsed.data.friendshipId);
       if (!friendship) {
-        friendship = await store.findFriendshipById(parsed.data.friendshipId);
-        if (friendship) {
-          friendRegistry?.add(friendship);
-        }
-      }
-      if (
-        !friendship ||
-        (friendship.deviceAId !== callerDeviceId && friendship.deviceBId !== callerDeviceId)
-      ) {
         socket.emit("friend:message:failed", {
           friendshipId: parsed.data.friendshipId,
           tempId: parsed.data.tempId,
@@ -424,7 +509,10 @@ export function registerFriendHandlers(
 
       const friendSocketIds = getSocketIdsByDevice(friendDeviceId);
       const messageId = randomUUID();
-      const sentAt = new Date().toISOString();
+      const sentAtMs = Date.now();
+      const sentAt = new Date(sentAtMs).toISOString();
+
+      recordFriendMessageMeta(matchmaker, friendship.id, messageId, callerDeviceId, sentAtMs);
 
       let delivered = false;
       for (const targetSocketId of friendSocketIds) {
@@ -477,6 +565,191 @@ export function registerFriendHandlers(
         tempId: parsed.data.tempId,
         reason: "server_error",
       });
+    }
+  });
+
+  socket.on("friend:message:edit", async (rawPayload: unknown) => {
+    const parsed = friendEditMessageSchema.safeParse(rawPayload);
+    if (!parsed.success) {
+      socket.emit("safety:warning", {
+        code: "INVALID_MESSAGE",
+        message: "Edited message must be between 1 and 1000 characters.",
+      });
+      return;
+    }
+
+    const callerDeviceId = socket.data.deviceId;
+    if (!callerDeviceId) {
+      socket.emit("friend:message:edit_failed", {
+        friendshipId: parsed.data.friendshipId,
+        messageId: parsed.data.messageId,
+        reason: "unauthorized",
+      });
+      return;
+    }
+
+    const meta = getFriendMessageMeta(matchmaker, parsed.data.friendshipId, parsed.data.messageId);
+    if (!meta || meta.senderDeviceId !== callerDeviceId) {
+      socket.emit("friend:message:edit_failed", {
+        friendshipId: parsed.data.friendshipId,
+        messageId: parsed.data.messageId,
+        reason: "not_allowed",
+      });
+      return;
+    }
+
+    if (Date.now() - meta.sentAt > editWindowMs) {
+      socket.emit("safety:warning", {
+        code: "EDIT_EXPIRED",
+        message: "This message can no longer be edited.",
+      });
+      socket.emit("friend:message:edit_failed", {
+        friendshipId: parsed.data.friendshipId,
+        messageId: parsed.data.messageId,
+        reason: "window_expired",
+      });
+      return;
+    }
+
+    if (messageLimiter) {
+      const decision = messageLimiter.consume(socket.id);
+      if (!decision.allowed) {
+        socket.emit("safety:warning", {
+          code: "RATE_LIMITED",
+          message: "You're editing messages too fast. Please slow down.",
+        });
+        socket.emit("friend:message:edit_failed", {
+          friendshipId: parsed.data.friendshipId,
+          messageId: parsed.data.messageId,
+          reason: "rate_limited",
+        });
+        return;
+      }
+    }
+
+    try {
+      const friendship = await resolveFriendship(callerDeviceId, parsed.data.friendshipId);
+      if (!friendship) {
+        socket.emit("friend:message:edit_failed", {
+          friendshipId: parsed.data.friendshipId,
+          messageId: parsed.data.messageId,
+          reason: "unauthorized",
+        });
+        return;
+      }
+
+      let outgoingText = parsed.data.text;
+      let wasFiltered = false;
+      if (filterEngine) {
+        const check = filterEngine.evaluate(outgoingText);
+        if (check.blocked) {
+          socket.emit("safety:warning", {
+            code: "MESSAGE_BLOCKED",
+            message: "Your edit was blocked by our safety filter.",
+          });
+          socket.emit("friend:message:edit_failed", {
+            friendshipId: parsed.data.friendshipId,
+            messageId: parsed.data.messageId,
+            reason: "blocked",
+          });
+          return;
+        }
+        outgoingText = check.text;
+        wasFiltered = check.filtered;
+      }
+
+      const friendDeviceId =
+        friendship.deviceAId === callerDeviceId
+          ? friendship.deviceBId
+          : friendship.deviceAId;
+
+      const payload = {
+        friendshipId: friendship.id,
+        messageId: parsed.data.messageId,
+        text: outgoingText,
+        editedAt: new Date().toISOString(),
+        ...(wasFiltered ? { filtered: true } : {}),
+      };
+
+      const targetIds = [
+        ...getSocketIdsByDevice(callerDeviceId),
+        ...getSocketIdsByDevice(friendDeviceId),
+      ];
+      if (targetIds.length === 0) {
+        socket.emit("friend:message:edited", payload);
+      } else {
+        for (const targetSocketId of new Set(targetIds)) {
+          io.sockets.sockets.get(targetSocketId)?.emit("friend:message:edited", payload);
+        }
+      }
+    } catch (err) {
+      console.error("[friend-edit-error]", err instanceof Error ? err.message : err);
+      socket.emit("friend:message:edit_failed", {
+        friendshipId: parsed.data.friendshipId,
+        messageId: parsed.data.messageId,
+        reason: "server_error",
+      });
+    }
+  });
+
+  socket.on("friend:typing", async (rawPayload: unknown) => {
+    const parsed = friendTypingSchema.safeParse(rawPayload);
+    if (!parsed.success) return;
+
+    const callerDeviceId = socket.data.deviceId;
+    if (!callerDeviceId) return;
+
+    try {
+      const friendship = await resolveFriendship(callerDeviceId, parsed.data.friendshipId);
+      if (!friendship) return;
+
+      const friendDeviceId =
+        friendship.deviceAId === callerDeviceId
+          ? friendship.deviceBId
+          : friendship.deviceAId;
+
+      for (const targetSocketId of getSocketIdsByDevice(friendDeviceId)) {
+        io.sockets.sockets.get(targetSocketId)?.emit("friend:typing", {
+          friendshipId: friendship.id,
+          isTyping: parsed.data.isTyping,
+        });
+      }
+    } catch {
+      // Typing events are best-effort
+    }
+  });
+
+  socket.on("friend:seen", async (rawPayload: unknown) => {
+    const parsed = friendSeenSchema.safeParse(rawPayload);
+    if (!parsed.success) return;
+
+    const callerDeviceId = socket.data.deviceId;
+    if (!callerDeviceId) return;
+
+    const meta = getFriendMessageMeta(matchmaker, parsed.data.friendshipId, parsed.data.messageId);
+    // Prevent forging "seen" receipts on your own messages or unknown IDs
+    if (!meta || meta.senderDeviceId === callerDeviceId) return;
+
+    try {
+      const friendship = await resolveFriendship(callerDeviceId, parsed.data.friendshipId);
+      if (!friendship) return;
+
+      const friendDeviceId =
+        friendship.deviceAId === callerDeviceId
+          ? friendship.deviceBId
+          : friendship.deviceAId;
+
+      const payload = {
+        friendshipId: friendship.id,
+        messageId: parsed.data.messageId,
+        seenAt: new Date().toISOString(),
+      };
+
+      for (const targetSocketId of getSocketIdsByDevice(friendDeviceId)) {
+        io.sockets.sockets.get(targetSocketId)?.emit("friend:seen", payload);
+      }
+    } catch {
+      // Read receipts are best-effort
     }
   });
 
