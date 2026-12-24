@@ -50,10 +50,18 @@ const DEFAULT_RECONNECT_GRACE_MS = 25_000;
 export const DEFAULT_EDIT_WINDOW_MS = 5 * 60_000;
 const MAX_TRACKED_MESSAGES_PER_ROOM = 200;
 const MAX_BUFFERED_MESSAGES_PER_ROOM = 20;
+const MAX_SNAPSHOT_BUFFER_PER_ROOM = 20;
 
 interface TrackedMessageMeta {
   senderDeviceId: string;
   sentAt: number;
+}
+
+interface SnapshotBufferEntry {
+  id: string;
+  senderDeviceId: string;
+  text: string;
+  sentAt: string;
 }
 
 interface BufferedRoomMessage {
@@ -173,8 +181,65 @@ function getMessageMeta(
   return messageMetaByMatchmaker.get(matchmaker)?.get(roomId)?.get(messageId);
 }
 
+// Ephemeral RAM-only ring buffer of the last 20 messages per active room for tamper-proof reports.
+// Wiped immediately when the room ends — casual chats are NEVER stored permanently on the server.
+const snapshotBufferByMatchmaker = new WeakMap<
+  Matchmaker,
+  Map<string, SnapshotBufferEntry[]>
+>();
+
+function recordSnapshotMessage(
+  matchmaker: Matchmaker,
+  roomId: string,
+  entry: SnapshotBufferEntry
+) {
+  let rooms = snapshotBufferByMatchmaker.get(matchmaker);
+  if (!rooms) {
+    rooms = new Map();
+    snapshotBufferByMatchmaker.set(matchmaker, rooms);
+  }
+  let ring = rooms.get(roomId);
+  if (!ring) {
+    ring = [];
+    rooms.set(roomId, ring);
+  }
+  if (ring.length >= MAX_SNAPSHOT_BUFFER_PER_ROOM) {
+    ring.shift();
+  }
+  ring.push({ ...entry, text: entry.text.slice(0, 1000) });
+}
+
+function recordSnapshotEdit(
+  matchmaker: Matchmaker,
+  roomId: string,
+  messageId: string,
+  newText: string
+) {
+  const ring = snapshotBufferByMatchmaker.get(matchmaker)?.get(roomId);
+  if (!ring) return;
+  const entry = ring.find((item) => item.id === messageId);
+  if (!entry) return;
+  // Preserve original text alongside edit so abusers cannot hide harassment behind an edit
+  entry.text = `${entry.text} [edited: ${newText}]`.slice(0, 1000);
+}
+
+export function getRoomSnapshotMessages(
+  matchmaker: Matchmaker,
+  roomId: string,
+  reporterDeviceId: string
+): Array<{ sender: "me" | "stranger"; text: string; sentAt: string }> {
+  const ring = snapshotBufferByMatchmaker.get(matchmaker)?.get(roomId);
+  if (!ring || ring.length === 0) return [];
+  return ring.map((item) => ({
+    sender: item.senderDeviceId === reporterDeviceId ? "me" : "stranger",
+    text: item.text.slice(0, 1000),
+    sentAt: item.sentAt,
+  }));
+}
+
 export function clearRoomMessageHistory(matchmaker: Matchmaker, roomId: string) {
   messageMetaByMatchmaker.get(matchmaker)?.delete(roomId);
+  snapshotBufferByMatchmaker.get(matchmaker)?.delete(roomId);
   clearRoomPendingMessages(matchmaker, roomId);
 }
 
@@ -461,6 +526,12 @@ export function registerChatHandlers(
 
     if (socket.data.deviceId) {
       recordMessageMeta(matchmaker, parsed.data.roomId, messageId, socket.data.deviceId, sentAtMs);
+      recordSnapshotMessage(matchmaker, parsed.data.roomId, {
+        id: messageId,
+        senderDeviceId: socket.data.deviceId,
+        text: outgoingText,
+        sentAt,
+      });
     }
 
     socket.emit("chat:message", {
@@ -585,6 +656,7 @@ export function registerChatHandlers(
       ...(wasFiltered ? { filtered: true } : {}),
     };
 
+    recordSnapshotEdit(matchmaker, parsed.data.roomId, parsed.data.messageId, outgoingText);
     io.to(parsed.data.roomId).emit("chat:message:edited", payload);
   });
 

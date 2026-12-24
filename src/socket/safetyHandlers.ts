@@ -2,7 +2,11 @@ import { Prisma } from "@prisma/client";
 import type { Server } from "socket.io";
 import { z } from "zod";
 import { prisma } from "../db";
-import { clearReconnectTimer, clearRoomMessageHistory } from "./chatHandlers";
+import {
+  clearReconnectTimer,
+  clearRoomMessageHistory,
+  getRoomSnapshotMessages,
+} from "./chatHandlers";
 import { clearPendingFriendRequests } from "./friendHandlers";
 import type { WhisprSocket } from "./index";
 import type { Matchmaker } from "./matchmaker";
@@ -245,15 +249,23 @@ export function registerSafetyHandlers(
     const partner = active.a.deviceId === callerDeviceId ? active.b : active.a;
     if (partner.deviceId === callerDeviceId) return;
 
-    // Hard server-side cap: store at most the last 20 messages
-    const cappedSnapshot = parsed.data.snapshotMessages.slice(-MAX_SNAPSHOT_MESSAGES);
+    // Always snapshot from the server's ephemeral ring buffer so reporters cannot fabricate fake messages.
+    const serverSnapshot = getRoomSnapshotMessages(
+      matchmaker,
+      parsed.data.roomId,
+      callerDeviceId
+    ).slice(-MAX_SNAPSHOT_MESSAGES);
 
     try {
+      // Auto-block the reported user so the reporter is never immediately re-matched with them.
+      await store.upsertBlock(callerDeviceId, partner.deviceId);
+      blockRegistry.addPair(callerDeviceId, partner.deviceId);
+
       await store.createReport({
         reporterId: callerDeviceId,
         reportedId: partner.deviceId,
         reason: parsed.data.reason,
-        snapshot: cappedSnapshot,
+        snapshot: serverSnapshot,
       });
 
       const ended = matchmaker.endRoom(socket.id);

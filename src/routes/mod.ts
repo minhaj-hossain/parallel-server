@@ -108,7 +108,9 @@ export interface ModStore {
     data: { status: ReportStatus; reviewedById: string; resolvedAt: Date }
   ): Promise<ModReportRecord>;
   listActiveBans(): Promise<BannedDeviceRecord[]>;
-  findDeviceById(deviceId: string): Promise<{ id: string } | null>;
+  findDeviceById(
+    deviceId: string
+  ): Promise<{ id: string; isBanned?: boolean; banReason?: string | null } | null>;
   banDevice(
     deviceId: string,
     data: { banReason: string; banExpiresAt: Date | null }
@@ -131,9 +133,15 @@ export interface ModStore {
 
 export const defaultPrismaModStore: ModStore = {
   async getStatsCounts() {
+    const now = new Date();
     const [openReports, activeBans, enabledFilters, totalFriendships] = await Promise.all([
       prisma.report.count({ where: { status: ReportStatus.OPEN } }),
-      prisma.anonymousDevice.count({ where: { isBanned: true } }),
+      prisma.anonymousDevice.count({
+        where: {
+          isBanned: true,
+          OR: [{ banExpiresAt: null }, { banExpiresAt: { gt: now } }],
+        },
+      }),
       prisma.filterRule.count({ where: { enabled: true } }),
       prisma.friendship.count(),
     ]);
@@ -219,8 +227,12 @@ export const defaultPrismaModStore: ModStore = {
   },
   listActiveBans() {
     // Explicit select: NEVER return secretHash or lastIpHash to staff UI
+    const now = new Date();
     return prisma.anonymousDevice.findMany({
-      where: { isBanned: true },
+      where: {
+        isBanned: true,
+        OR: [{ banExpiresAt: null }, { banExpiresAt: { gt: now } }],
+      },
       orderBy: { lastSeenAt: "desc" },
       select: {
         id: true,
@@ -235,7 +247,7 @@ export const defaultPrismaModStore: ModStore = {
   findDeviceById(deviceId) {
     return prisma.anonymousDevice.findUnique({
       where: { id: deviceId },
-      select: { id: true },
+      select: { id: true, isBanned: true, banReason: true },
     });
   },
   banDevice(deviceId, data) {
@@ -296,6 +308,7 @@ export interface ModRouterDeps {
   store?: ModStore;
   getLiveStats: () => { onlineCount: number; queueSize: number; activeRooms: number };
   onBanDevice: (deviceId: string, reason: string, expiresAt: Date | null) => void;
+  onUnbanDevice?: (deviceId: string) => void;
   refreshFilters: () => Promise<void>;
   audit?: (event: AuditEventInput) => Promise<unknown>;
 }
@@ -486,6 +499,8 @@ export function createModRouter(deps: ModRouterDeps) {
       }
 
       const unbanned = await store.unbanDevice(deviceId);
+      // Immediately clear cached ban state so the unbanned device can reconnect right away
+      deps.onUnbanDevice?.(deviceId);
 
       await audit({
         actorId: staff.id,
@@ -493,6 +508,10 @@ export function createModRouter(deps: ModRouterDeps) {
         action: "device.unban",
         targetType: "AnonymousDevice",
         targetId: deviceId,
+        meta: {
+          wasBanned: device.isBanned ?? null,
+          previousBanReason: device.banReason ?? null,
+        },
       });
 
       res.json({ device: unbanned });

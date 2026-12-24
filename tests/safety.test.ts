@@ -144,12 +144,26 @@ describe("Safety block & report handlers (Socket.IO integration)", () => {
       await new Promise((r) => setTimeout(r, 40));
       expect(safetyDb.reports.length).toBe(0);
 
-      // Send 25 messages in snapshot -> server stores only the LAST 20
-      const snapshotMessages: SnapshotMessage[] = Array.from({ length: 25 }, (_, i) => ({
-        sender: i % 2 === 0 ? "stranger" : "me",
-        text: `msg-${i + 1}`,
-        sentAt: new Date(1_700_000_000_000 + i * 1000).toISOString(),
-      }));
+      // Send 25 real messages through the server so its ephemeral ring buffer fills up
+      for (let i = 1; i <= 25; i += 1) {
+        const sender = i % 2 === 1 ? clientB : clientA;
+        const ack = waitForEvent(sender, "chat:message");
+        sender.emit("chat:message", {
+          roomId,
+          tempId: `tmp-${i}`,
+          text: `msg-${i}`,
+        });
+        await ack;
+      }
+
+      // Spoofed client snapshotMessages must be ignored by the server
+      const spoofedSnapshot: SnapshotMessage[] = [
+        {
+          sender: "stranger",
+          text: "SPOOFED_FAKE_MESSAGE",
+          sentAt: new Date(1_700_000_000_000).toISOString(),
+        },
+      ];
 
       const endedA = waitForEvent<{ reason: string }>(clientA, "chat:ended");
       const endedB = waitForEvent<{ reason: string }>(clientB, "chat:ended");
@@ -158,7 +172,7 @@ describe("Safety block & report handlers (Socket.IO integration)", () => {
       clientA.emit("safety:report", {
         roomId,
         reason: "Spam / Scam / Links",
-        snapshotMessages,
+        snapshotMessages: spoofedSnapshot,
       });
 
       expect((await endedA).reason).toBe("reported");
@@ -171,7 +185,14 @@ describe("Safety block & report handlers (Socket.IO integration)", () => {
       expect(saved.reportedId).toBe("rep-b");
       expect(saved.snapshot.length).toBe(20);
       expect(saved.snapshot[0]?.text).toBe("msg-6");
+      expect(saved.snapshot[0]?.sender).toBe("me");
       expect(saved.snapshot[19]?.text).toBe("msg-25");
+      expect(saved.snapshot[19]?.sender).toBe("stranger");
+      expect(saved.snapshot.some((m) => m.text.includes("SPOOFED"))).toBe(false);
+
+      // Reporting auto-blocks the pair so they cannot be immediately re-matched
+      expect(blockRegistry.isBlocked("rep-a", "rep-b")).toBe(true);
+      expect(safetyDb.blocks).toContainEqual({ blockerId: "rep-a", blockedId: "rep-b" });
     } finally {
       clientA.disconnect();
       clientB.disconnect();

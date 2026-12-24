@@ -13,6 +13,7 @@ import { getLiveMatchStats, refreshFilterRules } from "./socket";
 
 export interface CreateAppOptions {
   onBanDevice?: (deviceId: string, reason: string, expiresAt: Date | null) => void;
+  onUnbanDevice?: (deviceId: string) => void;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -95,6 +96,9 @@ export function createApp(options: CreateAppOptions = {}) {
       getLiveStats: getLiveMatchStats,
       onBanDevice: (deviceId, reason, expiresAt) => {
         options.onBanDevice?.(deviceId, reason, expiresAt);
+      },
+      onUnbanDevice: (deviceId) => {
+        options.onUnbanDevice?.(deviceId);
       },
       refreshFilters: refreshFilterRules,
     })

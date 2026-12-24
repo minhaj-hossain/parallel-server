@@ -2,12 +2,19 @@ import http from "node:http";
 import { createApp } from "./app";
 import { env } from "./config/env";
 import { prisma } from "./db";
-import { attachSocketServer, disconnectDevice } from "./socket";
+import {
+  attachSocketServer,
+  disconnectDevice,
+  invalidateDeviceCache,
+} from "./socket";
 
 let banHandler: ((deviceId: string, reason: string, expiresAt: Date | null) => void) | null = null;
 const app = createApp({
   onBanDevice: (deviceId, reason, expiresAt) => {
     banHandler?.(deviceId, reason, expiresAt);
+  },
+  onUnbanDevice: (deviceId) => {
+    invalidateDeviceCache(deviceId);
   },
 });
 const server = http.createServer(app);

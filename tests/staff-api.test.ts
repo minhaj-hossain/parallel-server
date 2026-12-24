@@ -22,6 +22,7 @@ function createTestHarness() {
   const now = new Date("2026-12-23T12:00:00Z");
   const auditLogs: AuditEventInput[] = [];
   const disconnected: Array<{ deviceId: string; reason: string; expiresAt: Date | null }> = [];
+  const unbannedIds: string[] = [];
   const revokedSessionsFor: string[] = [];
   let filterRefreshCount = 0;
 
@@ -237,6 +238,9 @@ function createTestHarness() {
       onBanDevice: (deviceId, reason, expiresAt) => {
         disconnected.push({ deviceId, reason, expiresAt });
       },
+      onUnbanDevice: (deviceId) => {
+        unbannedIds.push(deviceId);
+      },
       refreshFilters: async () => {
         filterRefreshCount += 1;
       },
@@ -261,6 +265,7 @@ function createTestHarness() {
     app,
     auditLogs,
     disconnected,
+    unbannedIds,
     revokedSessionsFor,
     getFilterRefreshCount: () => filterRefreshCount,
   };
@@ -334,6 +339,12 @@ describe("Staff REST APIs (/api/mod & /api/admin)", () => {
     expect(harness.disconnected.length).toBe(1);
     expect(harness.disconnected[0]?.deviceId).toBe("dev-bad");
     expect(harness.auditLogs.map((a) => a.action)).toEqual(["device.ban", "report.resolve"]);
+
+    // Unbanning a device invokes onUnbanDevice immediately (cache invalidation)
+    const unbanRes = await api("/api/mod/bans/dev-bad", { method: "DELETE" }, "mod-1");
+    expect(unbanRes.status).toBe(200);
+    expect(harness.unbannedIds).toEqual(["dev-bad"]);
+    expect(harness.auditLogs.some((a) => a.action === "device.unban")).toBe(true);
 
     // Reject unsafe ReDoS regex
     const badFilter = await api(
